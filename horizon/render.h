@@ -6415,6 +6415,9 @@ static constexpr AirportGround AIRPORT_GROUND[] = {AIRPORT_LAYOUTS[0], AIRPORT_L
                                                   AIRPORT_LAYOUTS[3], AIRPORT_LAYOUTS[4], AIRPORT_LAYOUTS[5]};
 
 static void drawSim(Strip &st, const View &v, bool photoQuality = false) {
+  const bool deck787 = v.sim->plane == TWINJET && v.sim->cam == CAM_COCKPIT &&
+                       !v.replay && !v.sim->spotting &&
+                       v.sim->phase != P_CRASHED && v.sim->phase != P_PARKED;
   unsigned long t0 = PROF_T();
   // world colours for the time of day (PAL is set by simView)
   const uint16_t G1 = PAL.g1, G2 = PAL.g2, FIELD = PAL.field, FLAT = PAL.flat, HAZE = PAL.haze, ASPH = PAL.asph,
@@ -6622,7 +6625,7 @@ static void drawSim(Strip &st, const View &v, bool photoQuality = false) {
         {RGB(60, 255, 90), RGB(40, 190, 65), RGB(30, 130, 50)},    // on the path
         {RGB(255, 190, 0), RGB(200, 145, 0), RGB(140, 100, 0)},    // near the edge
         {RGB(255, 60, 40), RGB(200, 45, 30), RGB(140, 35, 25)}};   // outside
-    for (int i = v.nchev - 1; !photoQuality && i >= 0; i--) {
+    for (int i = v.nchev - 1; !deck787 && !photoQuality && i >= 0; i--) {
       const View::Chev &q = v.chev[i];
       float mny = fminf(fminf(q.cy[0], q.cy[1]), fminf(q.cy[2], q.cy[3])), mxy = fmaxf(fmaxf(q.cy[0], q.cy[1]), fmaxf(q.cy[2], q.cy[3]));
       if (mxy + q.sz < st.y0 || mny - q.sz > st.y0 + STRIP) continue;
@@ -6666,7 +6669,7 @@ static void drawSim(Strip &st, const View &v, bool photoQuality = false) {
     fillRect(st, x - 3, sign.y - 4, width + 6, 12, C_YELLOW);
     text(st, x, sign.y - 2, sign.label, 1, C_BLACK);
   }
-  for (int i = 0; !photoQuality && v.sim->cam != CAM_PHOTO && !v.replay && i < v.ntag; i++) {  // callsign above the aircraft
+  for (int i = 0; !deck787 && !photoQuality && v.sim->cam != CAM_PHOTO && !v.replay && i < v.ntag; i++) {  // callsign above the aircraft
     const View::Tag &t = v.tag[i];
     if (t.y + 14 < st.y0 || t.y - 14 > st.y0 + STRIP) continue;
     const uint16_t TC = t.lead ? C_GREEN : RGB(60, 230, 255);
@@ -6729,9 +6732,6 @@ static void drawSim(Strip &st, const View &v, bool photoQuality = false) {
     textO(st, CX - textW("VIEW-LIMITING HOOD", 2) / 2, 100, "VIEW-LIMITING HOOD", 2, C_WHITE);
     textO(st, CX - textW("OUTSIDE VIEW BELOW 60 M", 1) / 2, 124, "OUTSIDE VIEW BELOW 60 M", 1, C_WHITE);
   }
-  const bool deck787 = v.sim->plane == TWINJET && v.sim->cam == CAM_COCKPIT &&
-                       !v.replay && !v.sim->spotting &&
-                       v.sim->phase != P_CRASHED && v.sim->phase != P_PARKED;
   if (deck787) draw787FlightDeck(st, v);
   if (!deck787 && v.instr && st.y0 + STRIP > 168) {  // cockpit: attitude indicator + ILS, bottom left
     const Sim &s0 = *v.sim;
@@ -6834,7 +6834,7 @@ static void drawSim(Strip &st, const View &v, bool photoQuality = false) {
   }
   if (v.external && s.camLocked)
     textO(st, 6, H - 16, "VIEW LOCKED", 1, C_WHITE);
-  if (v.arrow) {
+  if (v.arrow && (!deck787 || v.arrowRed)) {
     float bx = CX + v.ax * 96, by = CY + v.ay * 96, nx = -v.ay * 9, ny = v.ax * 9;
     fillTri(st, bx + v.ax * 16, by + v.ay * 16, bx + nx, by + ny, bx - nx, by - ny, v.arrowRed ? C_RED : C_YELLOW);
   }
@@ -6850,7 +6850,7 @@ static void drawSim(Strip &st, const View &v, bool photoQuality = false) {
     else snprintf(power, sizeof power, "THRUST %u%%", s.thrustNotch * 25);
     textO(st, 6, 31, power, 1, C_YELLOW);
   }
-  textO(st, (W - textW(v.vs, 1)) / 2, 8, v.vs, 1, C_WHITE);
+  if (!deck787) textO(st, (W - textW(v.vs, 1)) / 2, 8, v.vs, 1, C_WHITE);
   textO(st, (W - textW(v.clock, 1)) / 2, 18, v.clock, 1, PAL.night ? RGB(150, 170, 255) : C_WHITE);
   bool over = s.phase == P_PARKED || s.phase == P_CRASHED;
   if (!over && !deck787) {

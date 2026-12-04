@@ -12,22 +12,31 @@ static void draw787FlightDeck(Strip &st, const View &v) {
     textO(st, x - textW(label, 1) / 2, y, label, 1, colour);
   };
 
-  // Angular windscreen surrounds and the canted pillar beside the captain's forward pane.
-  fillRect(st, 0, 0, W, 9, bezel);
-  fillTri(st, 0, 8, 61, 8, 0, 30, frame);
-  fillTri(st, W, 8, W - 66, 8, W, 36, frame);
-  fillTri(st, 0, 27, 14, panelY, 0, panelY, frame);
-  fillTri(st, W, 19, W, panelY, W - 29, panelY, frame);
-  fillTri(st, 248, 8, 259, 8, 289, panelY, frame);
-  fillTri(st, 248, 8, 289, panelY, 277, panelY, frame);
-  thickLine(st, 248, 9, 277, panelY, 2, trim);
+  const uint16_t shadow = RGB(21, 25, 28), ledge = RGB(75, 76, 73);
+  auto quad = [&](int ax, int ay, int bx, int by, int cx, int cy, int dx, int dy, uint16_t color) {
+    fillTri(st, ax, ay, bx, by, cx, cy, color);
+    fillTri(st, ax, ay, cx, cy, dx, dy, color);
+  };
+
+  // The side glazing recedes behind the thick windscreen posts.
+  fillRect(st, 0, 0, W, 12, shadow);
+  quad(0, 8, 64, 8, 31, 18, 0, 45, frame);
+  quad(0, 31, 16, 22, 37, 153, 0, 164, shadow);
+  quad(10, 29, 16, 22, 37, 153, 30, 151, trim);
+  quad(237, 10, 255, 10, 291, 146, 270, 144, frame);
+  quad(237, 10, 242, 10, 275, 145, 270, 144, trim);
+  quad(249, 10, 255, 10, 291, 146, 284, 145, shadow);
+  quad(272, 9, W, 9, W, 39, 306, 23, frame);
+  line(st, 26, 20, 66, 11, trim);
+  line(st, 258, 13, 306, 23, trim);
 
   if (!v.hood && st.y0 < panelY && st.y0 + STRIP > 58) {
     constexpr int hudY = 116;
-    // The combiner frame is subdued against the outside view.
-    line(st, CX - 63, 73, CX + 63, 73, RGB(119, 158, 150));
-    line(st, CX - 63, 73, CX - 56, 143, RGB(119, 158, 150));
-    line(st, CX + 63, 73, CX + 56, 143, RGB(119, 158, 150));
+    // Draw a compact HUD without a box around the runway sightline.
+    for (int x : {CX - 52, CX + 52}) {
+      line(st, x, 96, x, 101, hud);
+      line(st, x - 4, 101, x + 4, 101, hud);
+    }
     value(CX - 45, 82, v.spd, hud);
     value(CX + 44, 82, v.alt, hud);
     int hdg = (360 + (int)lroundf(s.yaw * RAD)) % 360;
@@ -47,14 +56,17 @@ static void draw787FlightDeck(Strip &st, const View &v) {
       line(st, x, 136, x + 3, 139, magenta);
     }
   }
-  if (st.y0 + STRIP < panelY) return;
+  if (st.y0 + STRIP < 139) return;
 
-  // Four display positions across the main panel, seen from the left seat.
+  // Padded glareshield with a sloped top and a recessed display panel.
   fillRect(st, 0, panelY, W, H - panelY, frame);
-  fillRect(st, 0, panelY, W, 12, bezel);
-  line(st, 0, panelY, W, panelY, trim);
-  line(st, 0, 164, W, 164, trim);
-  fillRect(st, 109, 153, 138, 11, screen);
+  quad(0, 145, 36, 137, 266, 138, 320, 153, ledge);
+  quad(0, 145, 320, 151, 320, 163, 0, 166, shadow);
+  thickLine(st, 1, 144, 36, 138, 2, trim);
+  line(st, 36, 138, 265, 139, trim);
+  line(st, 266, 139, 318, 152, trim);
+  quad(0, 165, 319, 163, 319, 227, 0, 230, RGB(62, 65, 64));
+  fillRect(st, 111, 151, 134, 12, screen);
   char glareshield[27];
   int hdg = (360 + (int)lroundf(s.yaw * RAD)) % 360;
   snprintf(glareshield, sizeof glareshield, "HDG %03d   %s", hdg, s.apOn ? "CMD" : "MANUAL");
@@ -65,7 +77,9 @@ static void draw787FlightDeck(Strip &st, const View &v) {
   }
 
   auto lcd = [&](int x, int width) {
-    fillRect(st, x - 2, lcdY - 2, width + 4, lcdH + 4, bezel);
+    fillRect(st, x - 3, lcdY - 3, width + 6, lcdH + 6, shadow);
+    line(st, x - 2, lcdY - 2, x + width + 1, lcdY - 2, trim);
+    line(st, x - 2, lcdY + lcdH + 1, x + width + 1, lcdY + lcdH + 1, bezel);
     fillRect(st, x, lcdY, width, lcdH, screen);
   };
   lcd(11, 90);
@@ -144,5 +158,11 @@ static void draw787FlightDeck(Strip &st, const View &v) {
   attitude(273, 177, 32, 36);
   centre(289, 215, "ATT", C_WHITE);
   fillRect(st, 0, 228, W, H - 228, bezel);
-  if (v.gate[0]) centre(CX, 231, v.gate, C_WHITE);
+  // Only the top of the control wheel enters the captain's view.
+  thickLine(st, 41, 229, 50, 234, 7, shadow);
+  thickLine(st, 50, 234, 70, 234, 7, shadow);
+  thickLine(st, 70, 234, 80, 229, 7, shadow);
+  line(st, 43, 227, 52, 231, trim);
+  line(st, 69, 231, 78, 227, trim);
+  if (v.gate[0]) centre(CX + 27, 231, v.gate, C_WHITE);
 }
