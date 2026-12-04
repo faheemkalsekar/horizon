@@ -4038,6 +4038,12 @@ static void simView(const Sim &s0, View &v) {
   v.stall = !s0.replay && s.phase == P_AIR && s.plane != HELICOPTER && s.v < plane.rotate - 8 - 6 * s.gear + 3;
   float shake = v.stall ? sinf(s.clockT * 37) * 0.006f : 0, shake2 = v.stall ? sinf(s.clockT * 29 + 1) * 0.006f : 0;
   if (!v.external) {
+    if (s.plane == TWINJET) {
+      // The captain sits forward of the aircraft origin and left of its centreline.
+      ex = s.x + 13.5f * PF[0] - 1.1f * PR[0] + 4.7f * PU[0];
+      ey = s.y + 13.5f * PF[1] - 1.1f * PR[1] + 4.7f * PU[1];
+      ez = fmaxf(s.h + 1.4f, s.h + 13.5f * PF[2] - 1.1f * PR[2] + 4.7f * PU[2]);
+    }
     attitudeBasis(s.yaw + shake, s.pitch + shake2, s.bank, F, R, U);
   } else if (s.cam == CAM_PHOTO) {  // slow orbit round the aircraft, no HUD
     float sc = fmaxf(plane.length, plane.span) * (s.plane == HELICOPTER ? 0.4f : 1), a = s.clockT * 0.15f;
@@ -6077,8 +6083,8 @@ static void drawSprite(Strip &st, const Spr &q) {
   }
 }
 
-static void drawMinimap(Strip &st, const View &v) {
-  constexpr int MS = 80, MX = W - MS - 6, MY = H - MS - 6, pad = 5;
+static void drawMinimap(Strip &st, const View &v, int MX = W - 86, int MY = H - 86, int MS = 80) {
+  constexpr int pad = 5;
   if (MY + MS + 1 < st.y0 || MY - 1 >= st.y0 + STRIP) return;
   const Sim &s = *v.sim;
   if (s.mapMode == 2) return;

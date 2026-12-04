@@ -115,30 +115,8 @@ static void draw787FlightDeck(Strip &st, const View &v) {
   centre(89, 197, reading, hud);
   centre(56, 215, v.ils ? "LOC / G/S" : v.vs, v.ils ? magenta : C_WHITE);
 
-  // Heading-up navigation display. Runway lines and the next gate use world coordinates.
-  constexpr int nx = 148, ny = 214;
-  const uint16_t grid = RGB(57, 82, 88);
-  line(st, nx, 179, nx, ny, grid);
-  line(st, nx - 30, 196, nx + 30, 196, grid);
-  line(st, nx - 30, 185, nx + 30, 185, grid);
-  float sine = sinf(s.yaw), cosine = cosf(s.yaw);
-  auto project = [&](float x, float y, int &sx, int &sy) {
-    sx = nx + (int)(((x - s.x) * cosine - (y - s.y) * sine) * 0.005f);
-    sy = ny - (int)(((x - s.x) * sine + (y - s.y) * cosine) * 0.005f);
-    return sx >= 110 && sx < 186 && sy >= 173 && sy <= 218;
-  };
-  for (int i = 0; i < airportCount(s); ++i) {
-    int x, y, endX, endY;
-    const auto &a = s.airports[i];
-    if (project(a.x, a.y, x, y) && project(a.x, a.y + RWY_LEN, endX, endY))
-      line(st, x, y, endX, endY, C_WHITE);
-  }
-  if (s.gate < NG) {
-    int x, y;
-    if (project(s.g[s.gate].x, s.g[s.gate].y, x, y))
-      line(st, nx, ny, x, y, magenta);
-  }
-  fillTri(st, nx, ny - 5, nx - 3, ny, nx + 3, ny, C_WHITE);
+  // The inboard display uses the same map and mode as the external camera HUD.
+  if (!v.hood) drawMinimap(st, v, 122, 171, 52);
 
   centre(228, 175, "STATUS", C_WHITE);
   const char *gear = s.gearWear ? "GEAR DMG" : s.gear > 0.99f ? "GEAR DN" : s.gear < 0.01f ? "GEAR UP" : "GEAR TRANS";
