@@ -687,6 +687,11 @@ struct Sim {
   float incidentSpeed, incidentBank, incidentHeight;
   bool wakeActive;
   bool hood;
+  uint8_t deckRunway, deckAP;
+  bool deckTaxiCam, deckWipers, deckLights, deckDim;
+  bool deckGoAround, deckRightPattern;
+  uint8_t deckLeg;
+  float deckClimbAltitude;
   uint8_t radioRunway;  // encoded approach plus one, zero selects the nearest beam
   float flaps, spoilers;
   bool gearWear;
@@ -2612,6 +2617,90 @@ static void nextGate(Sim &s, bool good) {
   flashMsg(s, good ? "+100" : "MISSED", good);
 }
 
+enum DeckAP : uint8_t { DECK_HDG = 1, DECK_ALT = 2, DECK_APP = 4 };
+
+static void deckThreshold(const Sim &s, float &x, float &y, int &dir) {
+  uint8_t runway = s.deckRunway - 1;
+  dir = runway & 1 ? -1 : 1;
+  const auto &a = s.airports[runway / 2];
+  x = a.x;
+  y = a.y + (dir < 0 ? RWY_LEN : 0);
+}
+
+static void deckWaypoint(const Sim &s, int leg, float &x, float &y) {
+  int dir;
+  deckThreshold(s, x, y, dir);
+  if (!s.deckGoAround) return;
+  const float forward[] = {2400, 2400, -4200, -4200, 0};
+  x += (leg == 1 || leg == 2 ? (s.deckRightPattern ? 2200 : -2200) : 0);
+  y += dir * forward[leg];
+}
+
+static bool startDeckGoAround(Sim &s) {
+  if (s.phase != P_AIR || s.plane != TWINJET || s.mode == MISSION) return false;
+  if (!s.deckRunway) {
+    int airport = s.ap;
+    if (s.landClr >= 0) airport = s.landClr;
+    else if (s.mode == LANDING || s.mode == ROUTE) airport = destAirport(s);
+    s.deckRunway = 1 + airport * 2 + (cosf(s.yaw) < 0);
+  }
+  float x, y;
+  int dir;
+  deckThreshold(s, x, y, dir);
+  s.deckRightPattern = s.x >= x;
+  s.deckGoAround = true;
+  s.deckLeg = 0;
+  s.deckClimbAltitude = fmaxf(260, s.h + 80);
+  s.deckAP = 0;
+  s.apOn = false;
+  s.apStill = 0;
+  s.landClr = -1;
+  s.thrustNotch = 4;
+  atcSay(s, "TOWER: GO AROUND, CLIMB");
+  return true;
+}
+
+static void applyDeckControl(Sim &s, float &roll, float &pitch) {
+  if (s.plane != TWINJET) return;
+  if (s.phase != P_AIR) {
+    s.deckAP = 0;
+    s.deckGoAround = false;
+    return;
+  }
+  if (s.deckGoAround) {
+    float x, y;
+    deckWaypoint(s, s.deckLeg, x, y);
+    if (hypotf(s.x - x, s.y - y) < 470 && (s.deckLeg != 0 || s.h > 150)) {
+      if (++s.deckLeg >= 4) s.deckGoAround = false;
+    }
+  }
+  if (fabsf(roll) > 12 || fabsf(pitch) > 12) {
+    if (s.deckAP) flashMsg(s, "AUTOPILOT OFF", false);
+    s.deckAP = 0;
+  }
+  if (!s.deckAP) return;
+  float heading = s.apHdg, pitchTarget = atan2f(s.apAlt - s.h, 600);
+  if (s.deckAP & DECK_APP) {
+    float x, y;
+    int dir;
+    deckThreshold(s, x, y, dir);
+    float remaining = (y - s.y) * dir;
+    if (s.h < 55 || remaining < 250) { s.deckAP = 0; flashMsg(s, "FLY MANUAL FINAL", true); return; }
+    heading = wrapPi((dir == 1 ? 0 : (float)M_PI) + atan2f((x - s.x) * dir, 900));
+    pitchTarget = -3 * DEG + atan2f((remaining + 300) * 0.0524f - s.h, 650);
+    pitchTarget = fmaxf(-0.17f, fminf(0.12f, pitchTarget));
+  }
+  if (s.deckAP & (DECK_HDG | DECK_APP)) {
+    float bankTarget = fmaxf(-0.4f, fminf(0.4f, wrapPi(heading - s.yaw) * 1.5f));
+    float correction = (bankTarget - s.bank) * RAD * 0.6f;
+    roll = correction + copysignf(3, correction);
+  }
+  if (s.deckAP & (DECK_ALT | DECK_APP)) {
+    float correction = (pitchTarget - s.pitch) * RAD * 2;
+    pitch = correction + copysignf(3, correction);
+  }
+}
+
 static float planeDrag(uint8_t id) {
   float scale = id < AI_TYPES ? 55.0f / PLANES[id].cruise : 1.0f;
   return 0.0025f * scale * scale;
@@ -2906,7 +2995,7 @@ static void simStep(Sim &s, float inR, float inP, float dt) {
   const float DRAG = planeDrag(s.plane);
   // hands-off autopilot: hold the board level for 4 s in cruise and it flies itself (heading + altitude);
   // tilt it again to take over
-  if (s.apEnabled && s.phase == P_AIR && !isExtraMission(s)) {
+  if (s.apEnabled && !s.deckAP && !s.deckGoAround && s.phase == P_AIR && !isExtraMission(s)) {
     bool level = fabsf(inR) < 4 && fabsf(inP) < 4;
     if (s.apOn && (fabsf(inR) > 8 || fabsf(inP) > 8)) { s.apOn = false; s.apStill = 0; flashMsg(s, "AP OFF", false); }
     s.apStill = level ? s.apStill + dt : 0;
@@ -2927,6 +3016,7 @@ static void simStep(Sim &s, float inR, float inP, float dt) {
     s.apOn = false;
     s.apStill = 0;
   }
+  applyDeckControl(s, inR, inP);
   float r = dz(inR), p = dz(inP);
   // HELICOPTER: tilt forward to fly, back to slow (and climb once stopped), left/right to turn; hold a still hover to land
   if (s.plane == HELICOPTER && (s.phase == P_AIR || s.phase == P_TAKEOFF)) {
@@ -3086,6 +3176,8 @@ static void simStep(Sim &s, float inR, float inP, float dt) {
     float tmax = s.lead >= 0 ? 14 : 9;  // a little extra power to catch up
     if (s.emerg == 1) { tmax = 4.5f; vt = fminf(vt, plane.approach); }  // one engine: just enough to stay up
     if (s.manualPower && manualPowerAvailable(s)) thrust = tmax * (s.thrustNotch * 0.25f);
+    if (s.deckGoAround && s.deckLeg == 0 && s.h < s.deckClimbAltitude)
+      thrust = fminf(tmax, DRAG * plane.cruise * plane.cruise + 1.5f * (plane.cruise - s.v));
     thrust = thrust < 0 ? 0 : thrust > tmax ? tmax : thrust;
     float drag = DRAG;
     if (s.noEngine) { thrust = 0; drag = DRAG * 0.16f; }  // dead engine: clean glide, ~12:1
@@ -5805,10 +5897,11 @@ static void simView(const Sim &s0, View &v) {
     float best = 10000;
     for (int ap = 0; ap < airportCount(s); ap++)
       for (int end = 0; end < 2; end++) {
-        if (s.mode == LANDING && (ap != destAirport(s) || end != (s.approach & 1))) continue;
-        if (s.mode == FREEPLAY && s.radioRunway && s.radioRunway != ap * 2 + end + 1) continue;
+        if (!s.deckRunway && s.mode == LANDING && (ap != destAirport(s) || end != (s.approach & 1))) continue;
+        if (s.deckRunway && s.deckRunway != ap * 2 + end + 1) continue;
+        if (!s.deckRunway && s.mode == FREEPLAY && s.radioRunway && s.radioRunway != ap * 2 + end + 1) continue;
         float ox = s.airports[ap].x, ty = end ? s.airports[ap].y + RWY_LEN : s.airports[ap].y;
-        if (s.mode == LANDING && s.approach / 2 == MAX_AIRPORTS) ox += RWY2_X;
+        if (!s.deckRunway && s.mode == LANDING && s.approach / 2 == MAX_AIRPORTS) ox += RWY2_X;
         float hdg = end ? (float)M_PI : 0, toGo = end ? s.y - ty : ty - s.y;
         if (toGo < 200 || toGo > best || fabsf(wrapPi(s.yaw - hdg)) > 0.6f || fabsf(s.x - ox) > 1500) continue;
         best = toGo;
@@ -6233,6 +6326,19 @@ static void drawMinimap(Strip &st, const View &v, int MX = W - 86, int MY = H - 
       }
     }
   }
+  if (s.deckRunway) {
+    float prevX, prevY, x, y, wx, wy;
+    P(s.x, s.y, prevX, prevY);
+    for (int leg = s.deckGoAround ? s.deckLeg : 4; leg <= 4; ++leg) {
+      deckWaypoint(s, leg, wx, wy);
+      P(wx, wy, x, y);
+      float x0 = prevX, y0 = prevY, x1 = x, y1 = y;
+      if (clipLine(x0, y0, x1, y1, MX + 2, MY + 2, MX + MS - 3, MY + MS - 3))
+        line(st, x0, y0, x1, y1, RGB(226, 115, 255));
+      prevX = x;
+      prevY = y;
+    }
+  }
   P(s.x, s.y, ax, ay);
   ax = fmaxf(MX + pad, fminf(MX + MS - pad, ax));
   ay = fmaxf(MY + pad, fminf(MY + MS - pad, ay));
@@ -6574,6 +6680,17 @@ static void drawSim(Strip &st, const View &v, bool photoQuality = false) {
             if ((((tx * 7) ^ (ty * 13)) & 15) == 0) c = FIELD;  // (no division per pixel)
             else c = ((tx + ty) & 1) ? G1 : G2;
           }
+          if (v.sim->deckLights && PAL.night && v.sim->h < 180) {
+            int32_t dx = gx - v.px, dy = gy - v.py;
+            if (abs(dx) < 360 * 64 && abs(dy) < 360 * 64) {
+              float along = (dx * v.mhx + dy * v.mhy) / 64;
+              float side = fabsf(dx * v.mhy - dy * v.mhx) / 64;
+              if (along > 0 && along < 340 && side < 8 + along * .25f) {
+                float falloff = (1 - along / 340) * (1 - side / (8 + along * .25f));
+                c = mix565(c, RGB(218, 212, 176), (int)(115 * falloff));
+              }
+            }
+          }
         }
       }
       if (invp && invp <= v.invA * 2) simple = false;  // near, detailed ground: keep every row
@@ -6689,7 +6806,7 @@ static void drawSim(Strip &st, const View &v, bool photoQuality = false) {
     fillRect(st, l.x - 1, l.y - 1, l.sz + 1, l.sz + 1, l.c);
   }
 
-  if (v.rain) {  // rain streaks, re-scattered every frame
+  if (v.rain && (!deck787 || photoQuality)) {  // rain streaks, re-scattered every frame
     uint32_t seed = (uint32_t)(v.sim->tod * DAY_LEN * 25);
     const uint16_t RC = mix565(PAL.sky[2], RGB(235, 240, 250), 200);
     int n = v.sim->weather == WX_STORM ? 120 : 70;

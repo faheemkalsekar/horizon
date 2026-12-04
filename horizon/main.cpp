@@ -230,7 +230,7 @@ static void saveFlags() {
 }
 
 // ---------------- app ----------------
-enum Screen : uint8_t { HORIZON, PLANE_MENU, MODE_MENU, MISSION_MENU, SETUP_MENU, LOG_MENU, FLIGHT, PAUSE_MENU, CONTEST_BOARD, DEBRIEF, SPOTTING, DIRECTOR, ROUTE_BUILDER, HANGAR, BLACK_BOX, FLIGHT_TOOLS, RADIO_MENU };
+enum Screen : uint8_t { HORIZON, PLANE_MENU, MODE_MENU, MISSION_MENU, SETUP_MENU, LOG_MENU, FLIGHT, PAUSE_MENU, CONTEST_BOARD, DEBRIEF, SPOTTING, DIRECTOR, ROUTE_BUILDER, HANGAR, BLACK_BOX, FLIGHT_TOOLS, RADIO_MENU, DECK_MENU };
 static int8_t pendingMission = -1;  // mission picked before the setup screen (-1: not a mission)
 static Screen screen = HORIZON;
 static uint8_t planeChoice = 0;
@@ -809,6 +809,8 @@ static void rewindFlight() {
   sim.phase = P_AIR;
   sim.done = sim.toMenu = sim.replay = sim.afterLanding = sim.apOn = false;
   sim.onStrip = sim.onWater = sim.onCarrier = 0;
+  sim.deckAP = 0;
+  sim.deckGoAround = false;
   sim.timer = sim.recAcc = sim.recRollout = sim.apStill = 0;
   sim.recHead = sim.recN = sim.trailHead = sim.trailCount = 0;
   sim.res1[0] = sim.res2[0] = sim.res3[0] = 0;
@@ -877,8 +879,34 @@ struct ApproachBookmark {
 static ApproachBookmark bookmark;
 static bool bookmarkReady;
 
-enum FlightTool { TOOL_HOOD, TOOL_SAVE, TOOL_LOAD, TOOL_RADIO, TOOL_BACK, TOOL_COUNT };
-static uint8_t toolItem, radioItem, radioRunway;
+enum FlightTool { TOOL_HOOD, TOOL_SAVE, TOOL_LOAD, TOOL_RADIO, TOOL_DECK, TOOL_BACK, TOOL_COUNT };
+static uint8_t toolItem, radioItem, radioRunway, deckItem;
+enum DeckItem { DECK_RUNWAY, DECK_TAXI, DECK_WIPERS, DECK_AUTOPILOT, DECK_GO_AROUND,
+                DECK_LANDING_LIGHTS, DECK_PANEL_LIGHTS, DECK_RESUME, DECK_BACK, DECK_COUNT };
+
+static void drawDeckMenu(Strip &s, float hold) {
+  menuBackground(s);
+  menuHeader(s, "787 FLIGHT DECK", "", nullptr);
+  char runway[34];
+  snprintf(runway, sizeof runway, "%s %s", sim.deckRunway ? AIRPORT_LAYOUTS[(sim.deckRunway - 1) / 2].name : "SELECT RUNWAY",
+           sim.deckRunway ? ((sim.deckRunway - 1) & 1 ? "18" : "36") : "");
+  const char *labels[] = {"FLIGHT COMPUTER", "TAXI CAMERA", "WINDSCREEN WIPERS", "AUTOPILOT",
+                          "GO AROUND", "LANDING LIGHTS", "PANEL LIGHTS", "RESUME FLIGHT", "BACK"};
+  const char *values[] = {runway, sim.deckTaxiCam ? "AUTO" : "OFF", sim.deckWipers ? "ON" : "OFF",
+                         sim.deckAP == DECK_APP ? "APP" : sim.deckAP == (DECK_HDG | DECK_ALT) ? "HDG + ALT" :
+                         sim.deckAP == DECK_HDG ? "HDG" : sim.deckAP == DECK_ALT ? "ALT" : "OFF",
+                         sim.deckGoAround ? "CANCEL" : "EXECUTE",
+                         sim.deckLights ? "ON" : "OFF", sim.deckDim ? "DIM" : "BRIGHT", "", ""};
+  for (int i = 0; i < DECK_COUNT; ++i) {
+    int y = 36 + i * 20;
+    bool selected = deckItem == i;
+    fillRect(s, 12, y, W - 24, 18, selected ? MN_CARD_ON : MN_CARD);
+    outlineRect(s, 12, y, W - 24, 18, 1, selected ? C_YELLOW : MN_EDGE);
+    text(s, 20, y + 6, labels[i], 1, C_WHITE);
+    text(s, W - 20 - textW(values[i], 1), y + 6, values[i], 1, C_YELLOW);
+  }
+  menuFooter(s, hold, "SELECT");
+}
 
 static void drawToolMenu(Strip &s, float hold) {
   menuBackground(s);
@@ -886,14 +914,14 @@ static void drawToolMenu(Strip &s, float hold) {
   menuHeader(s, radio ? "TOWER RADIO" : "FLIGHT TOOLS", "", nullptr);
   const char *tools[] = {sim.hood ? "INSTRUMENT HOOD ON" : "INSTRUMENT HOOD OFF",
                           "SAVE THIS APPROACH", bookmarkReady ? "LOAD SAVED APPROACH" : "NO SAVED APPROACH",
-                          "TOWER RADIO", "BACK"};
+                          "TOWER RADIO", "787 FLIGHT DECK", "BACK"};
   char runway[44];
   snprintf(runway, sizeof runway, "%s  RWY %s", AIRPORT_LAYOUTS[radioRunway / 2].name,
            radioRunway & 1 ? "18" : "36");
   const char *radioLabels[] = {runway, "REQUEST DEPARTURE", "REQUEST LANDING", "BACK"};
   int count = radio ? 4 : TOOL_COUNT;
   for (int i = 0; i < count; ++i) {
-    int y = 48 + i * 30;
+    int y = 42 + i * 29;
     bool on = i == (radio ? radioItem : toolItem);
     fillRect(s, 12, y, W - 24, 25, on ? MN_CARD_ON : MN_CARD);
     outlineRect(s, 12, y, W - 24, 25, 1, on ? C_YELLOW : MN_EDGE);
@@ -1603,7 +1631,40 @@ static void bootAction(bool hold) {
             screen = RADIO_MENU;
           }
           break;
+        case TOOL_DECK:
+          if (sim.plane == TWINJET) { deckItem = DECK_RUNWAY; screen = DECK_MENU; }
+          break;
         case TOOL_BACK: screen = PAUSE_MENU; break;
+      }
+      break;
+    case DECK_MENU:
+      if (!hold) { deckItem = (deckItem + 1) % DECK_COUNT; break; }
+      switch (deckItem) {
+        case DECK_RUNWAY:
+          sim.deckRunway = (sim.deckRunway + 1) % (airportCount(sim) * 2 + 1);
+          sim.deckGoAround = false;
+          if (sim.deckAP == DECK_APP) sim.deckAP = 0;
+          break;
+        case DECK_TAXI: sim.deckTaxiCam = !sim.deckTaxiCam; break;
+        case DECK_WIPERS: sim.deckWipers = !sim.deckWipers; break;
+        case DECK_AUTOPILOT:
+          if (sim.phase == P_AIR && sim.mode != MISSION && !contest.active) {
+            uint8_t next = (sim.deckAP + 1) % (sim.deckRunway && sim.h >= 55 ? 5 : 4);
+            sim.deckAP = next;
+            sim.apOn = false;
+            sim.apStill = 0;
+            sim.apHdg = sim.yaw;
+            sim.apAlt = sim.h;
+          }
+          break;
+        case DECK_GO_AROUND:
+          if (sim.deckGoAround) sim.deckGoAround = false;
+          else if (!contest.active && startDeckGoAround(sim)) screen = FLIGHT;
+          break;
+        case DECK_LANDING_LIGHTS: sim.deckLights = !sim.deckLights; break;
+        case DECK_PANEL_LIGHTS: sim.deckDim = !sim.deckDim; break;
+        case DECK_RESUME: sim.cam = CAM_COCKPIT; screen = FLIGHT; break;
+        case DECK_BACK: screen = FLIGHT_TOOLS; break;
       }
       break;
     case RADIO_MENU:
@@ -2320,10 +2381,11 @@ void loop() {
       textC(st, CX, 103, "NO FLIGHT REEL YET", 2, C_WHITE);
       textC(st, CX, 228, "HOLD TO GO BACK", 1, C_YELLOW);
     });
-  } else if (screen == PAUSE_MENU || screen == CONTEST_BOARD || screen == DEBRIEF || screen == HANGAR || screen == BLACK_BOX || screen == FLIGHT_TOOLS || screen == RADIO_MENU) {
+  } else if (screen == PAUSE_MENU || screen == CONTEST_BOARD || screen == DEBRIEF || screen == HANGAR || screen == BLACK_BOX || screen == FLIGHT_TOOLS || screen == RADIO_MENU || screen == DECK_MENU) {
     float hold = buttonDown && !holdFired ? fminf(1, (millis() - downAt) / (float)HOLD_MS) : 0;
     if (screen == PAUSE_MENU) pushFrame([&](Strip &s) { drawPause(s, hold); });
     else if (screen == BLACK_BOX) pushFrame([&](Strip &s) { drawBlackBox(s, hold); });
+    else if (screen == DECK_MENU) pushFrame([&](Strip &s) { drawDeckMenu(s, hold); });
     else if (screen == FLIGHT_TOOLS || screen == RADIO_MENU) pushFrame([&](Strip &s) { drawToolMenu(s, hold); });
     else if (screen == HANGAR) pushFrame([&](Strip &s) { drawHangar(s, hold); });
     else if (screen == DEBRIEF) pushFrame([&](Strip &s) { drawDebrief(s, hold); });

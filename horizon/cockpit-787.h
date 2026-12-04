@@ -3,7 +3,8 @@ static void draw787FlightDeck(Strip &st, const View &v) {
   const Sim &s = *v.sim;
   constexpr uint16_t frame = RGB(51, 57, 60), trim = RGB(115, 112, 105);
   constexpr uint16_t bezel = RGB(27, 32, 36), screen = RGB(7, 15, 19);
-  constexpr uint16_t hud = RGB(112, 255, 151), magenta = RGB(255, 92, 218);
+  const uint16_t hud = s.deckDim ? RGB(68, 152, 104) : RGB(112, 255, 151);
+  constexpr uint16_t magenta = RGB(255, 92, 218);
   constexpr int panelY = 151, lcdY = 170, lcdH = 54;
   auto centre = [&](int x, int y, const char *label, uint16_t colour) {
     text(st, x - textW(label, 1) / 2, y, label, 1, colour);
@@ -31,6 +32,30 @@ static void draw787FlightDeck(Strip &st, const View &v) {
   line(st, 258, 13, 306, 23, trim);
 
   if (!v.hood && st.y0 < panelY && st.y0 + STRIP > 58) {
+    if (v.rain) {
+      float phase = s.clockT * 0.9f - floorf(s.clockT * 0.9f);
+      float travel = phase < 0.5f ? phase * 2 : (1 - phase) * 2;
+      float sweep = -0.9f + 1.76f * travel;
+      uint32_t seed = (uint32_t)(s.clockT * 2);
+      for (int i = 0; i < 92; ++i) {
+        uint32_t h = hash2(i, seed, 21);
+        int x = 18 + h % 285, y = 15 + (h >> 13) % 118;
+        if (y + 6 < st.y0 || y >= st.y0 + STRIP) continue;
+        int pivot = x < 160 ? 79 : 237;
+        int dx = x - pivot, dy = 138 - y;
+        if (s.deckWipers && dx * dx + dy * dy < 108 * 108 && dy > 0 &&
+            fabsf(atan2f(dx, dy)) < 0.9f && atan2f(dx, dy) < sweep) continue;
+        line(st, x, y, x - 2, y + 5, RGB(150, 189, 208));
+      }
+      if (s.deckWipers) {
+        for (int pivot : {79, 237}) {
+          int x = pivot + sinf(sweep) * 95;
+          int y = 138 - cosf(sweep) * 95;
+          thickLine(st, pivot, 140, x, y, 3, RGB(21, 28, 33));
+          line(st, pivot, 138, x, y - 1, RGB(65, 75, 78));
+        }
+      }
+    }
     constexpr int hudY = 116;
     // Draw a compact HUD without a box around the runway sightline.
     for (int x : {CX - 52, CX + 52}) {
@@ -69,7 +94,10 @@ static void draw787FlightDeck(Strip &st, const View &v) {
   fillRect(st, 111, 151, 134, 12, screen);
   char glareshield[27];
   int hdg = (360 + (int)lroundf(s.yaw * RAD)) % 360;
-  snprintf(glareshield, sizeof glareshield, "HDG %03d   %s", hdg, s.apOn ? "CMD" : "MANUAL");
+  const char *mode = s.deckAP == DECK_APP ? "APP" : s.deckAP == (DECK_HDG | DECK_ALT) ? "HDG+ALT" :
+                     s.deckAP == DECK_HDG ? "HDG HOLD" : s.deckAP == DECK_ALT ? "ALT HOLD" :
+                     s.apOn ? "CMD" : "MANUAL";
+  snprintf(glareshield, sizeof glareshield, "HDG %03d  %s", hdg, mode);
   centre(178, 155, glareshield, s.apOn ? hud : RGB(190, 212, 215));
   for (int x : {24, 45, 65, 89, 268, 286, 301}) {
     fillCircle(st, x, 158, 3, trim);
@@ -117,6 +145,12 @@ static void draw787FlightDeck(Strip &st, const View &v) {
 
   // The inboard display uses the same map and mode as the external camera HUD.
   if (!v.hood) drawMinimap(st, v, 122, 171, 52);
+  if (s.deckGoAround) {
+    int cue = s.deckLeg == 0 ? 99 : 111;
+    line(st, CX - 20, cue, CX - 5, cue, magenta);
+    line(st, CX + 5, cue, CX + 20, cue, magenta);
+    value(CX, 67, s.deckLeg == 0 ? "GO AROUND / CLIMB" : "RETURN TO FINAL", magenta);
+  }
 
   centre(228, 175, "STATUS", C_WHITE);
   const char *gear = s.gearWear ? "GEAR DMG" : s.gear > 0.99f ? "GEAR DN" : s.gear < 0.01f ? "GEAR UP" : "GEAR TRANS";
@@ -133,8 +167,34 @@ static void draw787FlightDeck(Strip &st, const View &v) {
     centre(228, 215, status, C_WHITE);
   }
 
-  attitude(273, 177, 32, 36);
-  centre(289, 215, "ATT", C_WHITE);
+  if (s.deckTaxiCam && s.phase != P_AIR && st.y0 < 222 && st.y0 + STRIP > 180) {
+    float fx = sinf(s.yaw), fy = cosf(s.yaw);
+    for (int y = 181; y < 219; y += 3) {
+      float ahead = 8 + 185.0f / (y - 176);
+      for (int x = 269; x < 309; x += 3) {
+        float across = (x - 289) * ahead / 34;
+        float wx = s.x + ahead * fx + across * fy, wy = s.y + ahead * fy - across * fx;
+        uint16_t c = pavedAt(s, wx, wy) ? RGB(81, 84, 85) : RGB(49, 81, 49);
+        const auto &field = s.airports[s.ap];
+        float lane = AIRPORT_LAYOUTS[s.ap].taxi;
+        if (fabsf(wx - field.x - lane) < .6f) c = C_YELLOW;
+        else if (fabsf(wx - field.x) < 1 && runwayAt(s, wx, wy)) c = C_WHITE;
+        fillRect(st, x, y, 3, 3, c);
+      }
+    }
+    fillRect(st, 285, 208, 8, 11, RGB(21, 23, 25));
+    fillRect(st, 288, 207, 2, 9, RGB(139, 146, 150));
+    centre(289, 173, "TAXI", hud);
+  } else if (s.phase == P_AIR || !s.deckTaxiCam) {
+    attitude(273, 177, 32, 36);
+    centre(289, 215, "ATT", C_WHITE);
+  }
+  if (s.deckDim && st.y0 + STRIP > panelY) {
+    int first = panelY > st.y0 ? panelY - st.y0 : 0;
+    for (int y = first; y < STRIP && st.y0 + y < H; ++y)
+      for (int x = 0; x < W; ++x)
+        st.buf[y * W + x] = mix565(st.buf[y * W + x], RGB(2, 5, 7), 92);
+  }
   fillRect(st, 0, 228, W, H - 228, bezel);
   // Only the top of the control wheel enters the captain's view.
   thickLine(st, 41, 229, 50, 234, 7, shadow);
@@ -142,5 +202,19 @@ static void draw787FlightDeck(Strip &st, const View &v) {
   thickLine(st, 70, 234, 80, 229, 7, shadow);
   line(st, 43, 227, 52, 231, trim);
   line(st, 69, 231, 78, 227, trim);
-  if (v.gate[0]) centre(CX + 27, 231, v.gate, C_WHITE);
+  if (s.deckRunway) {
+    float x, y;
+    int dir;
+    deckThreshold(s, x, y, dir);
+    float distance = hypotf(x - s.x, y - s.y);
+    int eta = (int)(distance / fmaxf(s.v, 10));
+    int descent = (int)fmaxf(0, distance - s.h / 0.0524f + 300);
+    char info[42];
+    if (s.phase == P_AIR && descent < 300 && s.h > 60)
+      snprintf(info, sizeof info, "RW%s %.1fKM %d:%02d DESCEND", dir > 0 ? "36" : "18", distance / 1000, eta / 60, eta % 60);
+    else
+      snprintf(info, sizeof info, "RW%s %.1fKM %d:%02d TOD %.1fKM", dir > 0 ? "36" : "18",
+               distance / 1000, eta / 60, eta % 60, descent / 1000.0f);
+    centre(203, 231, info, hud);
+  } else if (v.gate[0]) centre(CX + 27, 231, v.gate, C_WHITE);
 }
