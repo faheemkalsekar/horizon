@@ -1201,8 +1201,7 @@ static void startFlight(uint8_t mission = 0, bool quick = false, bool loadApproa
     atcSay(sim, "RESUMED WHERE YOU LEFT OFF");
   }
   else if (parked && stand.airport < airportCount(sim)) {
-    startPushback(sim, stand.airport, 0);
-    sim.x = stand.x; sim.y = stand.y; sim.yaw = stand.yaw;
+    startPushback(sim, stand.airport, 0);  // from the gate, or lined up on the runway if pushback is skipped
   } else if (quick && quickFlight.airport < airportCount(sim)) {
     startPushback(sim, quickFlight.airport, 0);
   }

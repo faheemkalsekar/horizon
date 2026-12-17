@@ -372,12 +372,12 @@ struct AirportLayout {
 static constexpr AirportLayout AIRPORT_LAYOUTS[] = {{"METRO INTL"}, {"PINE REGIONAL"}, {"IRONWORKS CARGO"},
                                                     {"RED MESA"},   {"CORAL ISLAND"},  {"SKYLINE INTL"}};
 // Airliners parked around the terminal for scenery: position and heading, nose to the building.
-struct ParkedJet { float x, y, yaw; };
+struct ParkedJet { float x, y, fx, fy; };
 static constexpr ParkedJet PARKED_JETS[] = {
-    {299, 861, -1.571f}, {299, 985, -1.571f}, {299, 1047, -1.571f},  // east side of the concourse
-    {203, 1123, 2.95f},  {257, 1123, -2.95f},                         // its north end
-    {333, 795, -2.405f}, {378, 755, -2.405f},                         // either side of the angled pier
-    {260, 691, 0.737f},  {305, 651, 0.737f}};
+    {299, 861, -1, 0}, {299, 985, -1, 0}, {299, 1047, -1, 0},  // east side of the concourse
+    {203, 1123, 0.19f, -0.982f},  {257, 1123, -0.19f, -0.982f},  // its north end
+    {333, 795, -0.67f, -0.742f},  {378, 755, -0.67f, -0.742f},   // either side of the angled pier
+    {260, 691, 0.67f, 0.742f},    {305, 651, 0.67f, 0.742f}};
 constexpr int PARKED_JET_COUNT = sizeof PARKED_JETS / sizeof PARKED_JETS[0];
 // Jet bridges from the building (x0, y0) to an aircraft door: the four working stands, then three empty ones.
 struct JetBridge { float x0, y0, x1, y1; };
@@ -3881,22 +3881,22 @@ struct MFace { uint8_t n, v[4], parent; bool cull, shadow; int8_t hint[3]; uint1
 #define MAXV 128
 #define MAXF 96
 struct AircraftMesh {
-  float vertices[MAXV][3];
   MFace faces[MAXF];
   int verticesUsed, facesUsed;
   int coreVertices, coreFaces;  // everything before the engines (used for far-away aircraft)
-  int16_t vq[MAXV][3];          // vertices in 1/16 m, for the integer pipeline
+  int16_t vq[MAXV][3];          // vertices in 1/16 m
 };
 
 static const AircraftMesh &aircraftMesh(uint8_t id) {
   static AircraftMesh meshes[PLANE_COUNT];
   AircraftMesh &mesh = meshes[id];
   if (mesh.verticesUsed) return mesh;
+  static float vertices[MAXV][3];  // metres, only while a mesh is being built
   const Plane &plane = PLANES[id];
   const bool prop = id == TURBOPROP || id == SEAPLANE, wide = id == WIDEBODY;
   const bool rear = id == BUSINESS_JET, cargo = id == CARGO_JET;
   auto V = [&](float f, float r, float u) {
-    auto &vertex = mesh.vertices[mesh.verticesUsed];
+    auto &vertex = vertices[mesh.verticesUsed];
     vertex[0] = f; vertex[1] = r; vertex[2] = u;
     return (uint8_t)mesh.verticesUsed++;
   };
@@ -3950,7 +3950,7 @@ static const AircraftMesh &aircraftMesh(uint8_t id) {
     mesh.coreVertices = mesh.verticesUsed;
     mesh.coreFaces = mesh.facesUsed;
     for (int k = 0; k < mesh.verticesUsed; k++)
-      for (int c = 0; c < 3; c++) mesh.vq[k][c] = (int16_t)lroundf(mesh.vertices[k][c] * 16);
+      for (int c = 0; c < 3; c++) mesh.vq[k][c] = (int16_t)lroundf(vertices[k][c] * 16);
     return mesh;
   }
   if (id == HELICOPTER) {  // rounded cabin, glass bubble nose, engine cowling, tapered boom, fin + tailplane, wheel fairings
@@ -4011,7 +4011,7 @@ static const AircraftMesh &aircraftMesh(uint8_t id) {
     mesh.coreVertices = mesh.verticesUsed;
     mesh.coreFaces = mesh.facesUsed;
     for (int k = 0; k < mesh.verticesUsed; k++)
-      for (int c = 0; c < 3; c++) mesh.vq[k][c] = (int16_t)lroundf(mesh.vertices[k][c] * 16);
+      for (int c = 0; c < 3; c++) mesh.vq[k][c] = (int16_t)lroundf(vertices[k][c] * 16);
     return mesh;
   }
   // hull
@@ -4125,7 +4125,7 @@ static const AircraftMesh &aircraftMesh(uint8_t id) {
     }
   }
   for (int k = 0; k < mesh.verticesUsed; k++)
-    for (int c = 0; c < 3; c++) mesh.vq[k][c] = (int16_t)lroundf(mesh.vertices[k][c] * 16);
+    for (int c = 0; c < 3; c++) mesh.vq[k][c] = (int16_t)lroundf(vertices[k][c] * 16);
   return mesh;
 }
 
@@ -4693,11 +4693,21 @@ static void simView(const Sim &s0, View &v) {
   };
   auto box = [&](float x0, float x1, float y0, float y1, float z0, float z1, uint16_t cw, uint16_t ce,
                  uint16_t cns, uint16_t ct) {
-    if (ex < x0) quad(x0, y0, z0, x0, y1, z0, x0, y1, z1, x0, y0, z1, cw);
-    if (ex > x1) quad(x1, y0, z0, x1, y1, z0, x1, y1, z1, x1, y0, z1, ce);
-    if (ey < y0) quad(x0, y0, z0, x1, y0, z0, x1, y0, z1, x0, y0, z1, cns);
-    if (ey > y1) quad(x0, y1, z0, x1, y1, z0, x1, y1, z1, x0, y1, z1, cns);
-    if (ez > z1) quad(x0, y0, z1, x1, y0, z1, x1, y1, z1, x0, y1, z1, ct);
+    const int32_t X[2] = {(int32_t)(x0 * 16), (int32_t)(x1 * 16)}, Y[2] = {(int32_t)(y0 * 16), (int32_t)(y1 * 16)},
+                  Z[2] = {(int32_t)(z0 * 16), (int32_t)(z1 * 16)};
+    int32_t corner[8][3];  // bit 0: east, bit 1: north, bit 2: top
+    for (int i = 0; i < 8; i++) camI(X[i & 1], Y[i >> 1 & 1], Z[i >> 2], corner[i]);
+    auto side = [&](int a, int b, int c, int d, uint16_t color) {
+      int32_t face[4][3];
+      const int order[4] = {a, b, c, d};
+      for (int k = 0; k < 4; k++) memcpy(face[k], corner[order[k]], sizeof face[k]);
+      polyI(face, 4, color, v.tri, v.ntri, MAX_WORLD_TRI);
+    };
+    if (E16[0] < X[0]) side(0, 2, 6, 4, cw);
+    if (E16[0] > X[1]) side(1, 3, 7, 5, ce);
+    if (E16[1] < Y[0]) side(0, 1, 5, 4, cns);
+    if (E16[1] > Y[1]) side(2, 3, 7, 6, cns);
+    if (E16[2] > Z[1]) side(4, 5, 7, 6, ct);
   };
   // Project a polygon already in camera space (same clipping as poly()).
   auto polyC = [&](const float (*c)[3], int n, uint16_t col, PTri *out, int &cnt, int maxc) {
@@ -4860,7 +4870,8 @@ static void simView(const Sim &s0, View &v) {
         if (!f.shadow) continue;
         float w[4][3];
         for (int k = 0; k < f.n; k++) {
-          const float *m = mesh.vertices[f.v[k]];
+          const int16_t *q = mesh.vq[f.v[k]];
+          const float m[3] = {q[0] / 16.0f, q[1] / 16.0f, q[2] / 16.0f};
           for (int i = 0; i < 2; i++) w[k][i] = (i ? py : px) + m[0] * shape.length * MF[i] + m[1] * shape.span * MR[i] + m[2] * shape.height * MU[i];
           w[k][2] = 0.05f;
         }
@@ -5072,6 +5083,15 @@ static void simView(const Sim &s0, View &v) {
         for (int j = cj - ring; j <= cj + ring && nb < limit; j++)
           for (int i = ci - ring; i <= ci + ring && nb < limit; i++) {
             if (abs(i - ci) != ring && abs(j - cj) != ring) continue;
+            const int32_t maxHeight = city ? 310 * 16 : 57 * 16;
+            int32_t ci16[3];
+            auto outOfView = [&] {
+              return ci16[2] < -maxHeight || abs(ci16[0]) > ci16[2] + maxHeight * 2 || abs(ci16[1]) > ci16[2] * 3 / 4 + maxHeight * 2;
+            };
+            if (city) {  // most blocks are out of view: settle that before any floating point
+              camI((2 * i + 1) * (8 << CITY_BLOCK_SHIFT), (2 * j + 1) * (8 << CITY_BLOCK_SHIFT), maxHeight / 2, ci16);
+              if (outOfView()) continue;
+            }
             uint32_t g = hash2(i, j, 91);
             float bx = (i + (city ? 0.5f : 0.2f + (g & 255) / 420.0f)) * cell;
             float by = (j + (city ? 0.5f : 0.2f + ((g >> 8) & 255) / 420.0f)) * cell;
@@ -5088,11 +5108,11 @@ static void simView(const Sim &s0, View &v) {
               if ((g >> 16) % 100 >= (town ? 85u : 30u)) continue;
             }
             // Reject scenery outside the view before testing roads, terrain, or airport exclusions.
+            if (!city) {
+              camI((int32_t)(bx * 16), (int32_t)(by * 16), maxHeight / 2, ci16);
+              if (outOfView()) continue;
+            }
             float c[3];
-            const float maxHeight = city ? 310.0f : 57.0f;
-            cam(bx, by, maxHeight * 0.5f, c);
-            if (c[2] < -maxHeight || fabsf(c[0]) > c[2] + maxHeight * 2 ||
-                fabsf(c[1]) > c[2] * 0.75f + maxHeight * 2) continue;
             bool skip = false;
             for (int ap = 0; ap < fields && !skip; ap++) {
               const Rect &F = footprints[ap];
@@ -5186,63 +5206,95 @@ static void simView(const Sim &s0, View &v) {
                               WALL = RGB(206, 204, 196), WALL_S = RGB(168, 167, 161), ROOF = RGB(188, 190, 190),
                               SKYLIGHT = RGB(66, 70, 74);
     const uint16_t windows = PAL.night ? RGB(255, 213, 135) : RGB(62, 92, 120);
-    // A straight stretch of terminal: pale walls, a window band and a row of dark skylights along the roof.
-    auto pier = [&](float px, float py, float ax, float ay, float len, float wid, float h, int skylights, bool ends) {
-      float along = (ex - px) * ax + (ey - py) * ay, across = (ex - px) * ay - (ey - py) * ax;
-      bool detail = fabsf(along) + fabsf(across) < 1800;
-      auto face = [&](float a0, float b0, float a1, float b1, float z0, float z1, uint16_t color, bool lit) {
-        quad(px + ax * a0 + ay * b0, py + ay * a0 - ax * b0, z0, px + ax * a1 + ay * b1, py + ay * a1 - ax * b1, z0,
-             px + ax * a1 + ay * b1, py + ay * a1 - ax * b1, z1, px + ax * a0 + ay * b0, py + ay * a0 - ax * b0, z1, color, lit);
-      };
-      auto flat = [&](float a0, float b0, float a1, float b1, float z, uint16_t color, bool lit) {
-        quad(px + ax * a0 + ay * b0, py + ay * a0 - ax * b0, z, px + ax * a1 + ay * b0, py + ay * a1 - ax * b0, z,
-             px + ax * a1 + ay * b1, py + ay * a1 - ax * b1, z, px + ax * a0 + ay * b1, py + ay * a0 - ax * b1, z, color, lit);
-      };
-      const float L = len * 0.5f, B = wid * 0.5f;
-      for (int side = -1; side <= 1; side += 2) {
-        if (across * side > B) {
-          face(-L, B * side, L, B * side, 0, h, side * ax > 0 ? WALL_S : WALL, false);
-          if (detail) face(-L, (B + 0.2f) * side, L, (B + 0.2f) * side, 5, h - 3.5f, windows, PAL.night);
-        }
-        if (ends && along * side > L) {
-          face(L * side, -B, L * side, B, 0, h, WALL_S, false);
-          if (detail) face((L + 0.2f) * side, -B + 4, (L + 0.2f) * side, B - 4, 5, h - 3.5f, windows, PAL.night);
-        }
+    // Terminal geometry runs in integers (1/16 m) in a frame lying along the building: a = along, b = to its right.
+    struct Frame { int32_t o[3], a[3], b[3], eyeA, eyeB; };
+    const int32_t eyeZ = ez * 16;
+    auto frameAt = [&](float px, float py, float ax, float ay) {
+      Frame q;
+      camF(px, py, 0, q.o);
+      const float *basis[3] = {R, U, F};
+      for (int i = 0; i < 3; i++) {
+        q.a[i] = lroundf((basis[i][0] * ax + basis[i][1] * ay) * 1024);
+        q.b[i] = lroundf((basis[i][0] * ay - basis[i][1] * ax) * 1024);
       }
-      if (ez <= h) return;
-      flat(-L, -B, L, B, h, ROOF, false);
+      q.eyeA = ((ex - px) * ax + (ey - py) * ay) * 16;
+      q.eyeB = ((ex - px) * ay - (ey - py) * ax) * 16;
+      return q;
+    };
+    auto point = [&](const Frame &q, int32_t a, int32_t b, int32_t z, int32_t c[3]) {
+      for (int i = 0; i < 3; i++) c[i] = q.o[i] + ((q.a[i] * a + q.b[i] * b + BI[i][2] * z) >> 10);
+    };
+    auto wall = [&](const Frame &q, int a0, int b0, int a1, int b1, int z0, int z1, uint16_t color, bool lit = false) {
+      int32_t c[4][3];
+      point(q, a0, b0, z0, c[0]); point(q, a1, b1, z0, c[1]); point(q, a1, b1, z1, c[2]); point(q, a0, b0, z1, c[3]);
+      polyI(c, 4, color, v.tri, v.ntri, MAX_WORLD_TRI, lit);
+    };
+    auto flat = [&](const Frame &q, int a0, int b0, int a1, int b1, int z, uint16_t color, bool lit = false) {
+      int32_t c[4][3];
+      point(q, a0, b0, z, c[0]); point(q, a1, b0, z, c[1]); point(q, a1, b1, z, c[2]); point(q, a0, b1, z, c[3]);
+      polyI(c, 4, color, v.tri, v.ntri, MAX_WORLD_TRI, lit);
+    };
+    auto block = [&](const Frame &q, int a0, int a1, int b, int z0, int z1, uint16_t top, uint16_t side) {
+      if (q.eyeA < a0) wall(q, a0, -b, a0, b, z0, z1, side);
+      if (q.eyeA > a1) wall(q, a1, -b, a1, b, z0, z1, side);
+      if (abs(q.eyeB) > b) { int near = q.eyeB > 0 ? b : -b; wall(q, a0, near, a1, near, z0, z1, side); }
+      if (eyeZ > z1) flat(q, a0, -b, a1, b, z1, top);
+    };
+    // A straight stretch of terminal: pale walls, a window band and a row of dark skylights along the roof.
+    auto pier = [&](float px, float py, float ax, float ay, int len, int wid, int h, int skylights, bool ends) {
+      const Frame q = frameAt(px, py, ax, ay);
+      const int L = len / 2, B = wid / 2;
+      const bool detail = abs(q.eyeA) + abs(q.eyeB) < 1800 * 16;
+      const int z0 = 5 * 16, z1 = h - 56;
+      if (abs(q.eyeB) > B) {
+        int side = q.eyeB > 0 ? 1 : -1;
+        wall(q, -L, B * side, L, B * side, 0, h, side * ay > 0 ? WALL_S : WALL);
+        if (detail) wall(q, -L, (B + 3) * side, L, (B + 3) * side, z0, z1, windows, PAL.night);
+      }
+      if (ends && abs(q.eyeA) > L) {
+        int side = q.eyeA > 0 ? 1 : -1;
+        wall(q, L * side, -B, L * side, B, 0, h, WALL_S);
+        if (detail) wall(q, (L + 3) * side, 64 - B, (L + 3) * side, B - 64, z0, z1, windows, PAL.night);
+      }
+      if (eyeZ <= h) return;
+      flat(q, -L, -B, L, B, h, ROOF);
       for (int i = 0; detail && i < skylights; i++) {
-        float a = -L + (i + 0.5f) * len / skylights, half = len / skylights * 0.38f;
-        flat(a - half, -8, a + half, 6, h + 0.1f, PAL.night ? RGB(196, 158, 92) : SKYLIGHT, PAL.night);
+        int a = -L + (2 * i + 1) * len / (2 * skylights), half = len * 3 / (8 * skylights);
+        flat(q, a - half, -128, a + half, 96, h + 2, PAL.night ? RGB(196, 158, 92) : SKYLIGHT, PAL.night);
       }
     };
-    // Regular prism with n sides (even): the walls facing the eye, then the roof.
-    auto drum = [&](float px, float py, int n, float r, float z0, float z1, uint16_t wall, uint16_t roof, bool band) {
-      float c[12][2];
+    // Regular prism with 8 or 12 sides: the walls facing the eye, then the roof. Sizes in 1/16 m.
+    auto drum = [&](const Frame &q, int n, int r, int z0, int z1, uint16_t color, uint16_t roof, bool band) {
+      static constexpr int16_t RIM12[12][2] = {{265, 989}, {724, 724}, {989, 265}, {989, -265}, {724, -724}, {265, -989},
+                                               {-265, -989}, {-724, -724}, {-989, -265}, {-989, 265}, {-724, 724}, {-265, 989}};
+      static constexpr int16_t RIM8[8][2] = {{392, 946}, {946, 392}, {946, -392}, {392, -946}, {-392, -946}, {-946, -392}, {-946, 392}, {-392, 946}};
+      const int16_t(*rim)[2] = n == 12 ? RIM12 : RIM8;
       for (int i = 0; i < n; i++) {
-        float a = (i + 0.5f) * 2 * (float)M_PI / n;
-        c[i][0] = px + r * sinf(a);
-        c[i][1] = py + r * cosf(a);
+        const int16_t *p0 = rim[i], *p1 = rim[(i + 1) % n];
+        int nx = p0[0] + p1[0], ny = p0[1] + p1[1];  // outward normal
+        if ((int64_t)nx * (q.eyeB * 2048 / r - nx) + (int64_t)ny * (q.eyeA * 2048 / r - ny) <= 0) continue;
+        wall(q, p0[1] * r >> 10, p0[0] * r >> 10, p1[1] * r >> 10, p1[0] * r >> 10, z0, z1, dim565(color, nx < 0 ? 252 : 206));
+        int out = r + 4;
+        if (band) wall(q, p0[1] * out >> 10, p0[0] * out >> 10, p1[1] * out >> 10, p1[0] * out >> 10, z0 + 80, z1 - 64, windows, PAL.night);
       }
-      for (int i = 0; i < n; i++) {
-        const float *a = c[i], *b = c[(i + 1) % n];
-        float mx = (a[0] + b[0]) * 0.5f, my = (a[1] + b[1]) * 0.5f;
-        if ((mx - px) * (ex - mx) + (my - py) * (ey - my) <= 0) continue;
-        quad(a[0], a[1], z0, b[0], b[1], z0, b[0], b[1], z1, a[0], a[1], z1, dim565(wall, 206 + 46 * (mx < px)));
-        if (band) {
-          float ox_ = (mx - px) * 0.01f, oy_ = (my - py) * 0.01f;
-          quad(a[0] + ox_, a[1] + oy_, z0 + 5, b[0] + ox_, b[1] + oy_, z0 + 5, b[0] + ox_, b[1] + oy_, z1 - 4,
-               a[0] + ox_, a[1] + oy_, z1 - 4, windows, PAL.night);
-        }
+      if (eyeZ <= z1) return;
+      int32_t c[12][3];
+      for (int i = 0; i < n; i++) point(q, rim[i][1] * r >> 10, rim[i][0] * r >> 10, z1, c[i]);
+      for (int i = 1; i + 2 < n; i += 2) {
+        int32_t four[4][3];
+        memcpy(four[0], c[0], sizeof four[0]);
+        memcpy(four[1], c[i], 3 * sizeof four[0]);
+        polyI(four, 4, roof, v.tri, v.ntri, MAX_WORLD_TRI);
       }
-      for (int i = 1; ez > z1 && i + 2 < n; i += 2)
-        quad(c[0][0], c[0][1], z1, c[i][0], c[i][1], z1, c[i + 1][0], c[i + 1][1], z1, c[i + 2][0], c[i + 2][1], z1, roof);
     };
     auto jetBridge = [&](float x0, float y0, float x1, float y1) {
-      float dx = x1 - x0, dy = y1 - y0, yaw = atan2f(dx, dy), len = hypotf(dx, dy);
-      if (fabsf(ex - x1) + fabsf(ey - y1) < 260) obox(x1 - dx * 0.2f, y1 - dy * 0.2f, yaw, 1.2f, 1.2f, 0, 3.6f, JB_S, JB_S);  // wheeled leg
-      obox((x0 + x1) * 0.5f, (y0 + y1) * 0.5f, yaw, len, 3.2f, 3.6f, 6.6f, JB, JB_S);
-      if (fabsf(ex - x1) + fabsf(ey - y1) < 260) obox(x1, y1, yaw, 4.5f, 4.6f, 3.4f, 7, JB, JB_S);  // cab at the door
+      float dx = x1 - x0, dy = y1 - y0, len = hypotf(dx, dy);
+      const Frame q = frameAt(x0, y0, dx / len, dy / len);
+      const int L = len * 16;
+      const bool near = abs(q.eyeA - L) + abs(q.eyeB) < 260 * 16;
+      if (near) block(q, L * 4 / 5 - 10, L * 4 / 5 + 10, 10, 0, 58, JB_S, JB_S);  // wheeled leg
+      block(q, 0, L, 26, 58, 106, JB, JB_S);
+      if (near) block(q, L - 36, L + 36, 37, 54, 112, JB, JB_S);  // cab at the door
     };
     // Over the triangle budget: leave out the farthest parked jets and city blocks, never what's close to you.
     auto cost = [&](const Obj &o) {
@@ -5271,28 +5323,30 @@ static void simView(const Sim &s0, View &v) {
         }
         float hx = ox + field.hubX, hy = oy + field.hubY;
         if (part < 4) {
-          pier(ox + field.terminal + field.terminalDepth * 0.5f, oy + field.gateY(part), 0, 1, field.standPitch,
-               field.terminalDepth, field.terminalHeight, part < 3 ? 4 : 0, part == 3);
+          pier(ox + field.terminal + field.terminalDepth * 0.5f, oy + field.gateY(part), 0, 1, field.standPitch * 16,
+               field.terminalDepth * 16, field.terminalHeight * 16, part < 3 ? 4 : 0, part == 3);
         } else if (part == 4) {  // the round hub, with a raised drum and a glass lantern in the middle
+          const Frame q = frameAt(hx, hy, 0, 1);
+          const int top = 19 * 16;
           auto middle = [&] {
-            drum(hx, hy, 8, 16, 19, 23, WALL, ROOF, false);
-            if (ez > 23) drum(hx, hy, 8, 10, 23, 23.1f, SKYLIGHT, PAL.night ? RGB(196, 158, 92) : SKYLIGHT, false);
+            drum(q, 8, 16 * 16, top, top + 64, WALL, ROOF, false);
+            if (eyeZ > top + 64) drum(q, 8, 10 * 16, top + 64, top + 66, SKYLIGHT, PAL.night ? RGB(196, 158, 92) : SKYLIGHT, false);
           };
-          if (ez <= 19) middle();
-          drum(hx, hy, 12, field.hubRadius, 0, 19, WALL, RGB(176, 178, 177), true);
-          if (ez > 19) middle();
+          if (eyeZ <= top) middle();
+          drum(q, 12, field.hubRadius * 16, 0, top, WALL, RGB(176, 178, 177), true);
+          if (eyeZ > top) middle();
         } else if (part < 5 + PIER_PARTS) {
           float len = (field.pierLength - 28) / PIER_PARTS, along = 28 + (part - 4.5f) * len;
-          pier(hx + field.pierX * along, hy + field.pierY * along, field.pierX, field.pierY, len, field.pierWidth,
-               field.terminalHeight, 4, false);
+          pier(hx + field.pierX * along, hy + field.pierY * along, field.pierX, field.pierY, len * 16, field.pierWidth * 16,
+               field.terminalHeight * 16, 4, false);
         } else {  // check-in hall at the landside end
           float along = field.pierLength + 17;
-          pier(hx + field.pierX * along, hy + field.pierY * along, field.pierX, field.pierY, 34, 72, 20, 0, true);
+          pier(hx + field.pierX * along, hy + field.pierY * along, field.pierX, field.pierY, 34 * 16, 72 * 16, 20 * 16, 0, true);
         }
       } else if (ob[i].kind == 12) {  // airliner parked for scenery, with its jet bridge
         const ParkedJet &jet = PARKED_JETS[ob[i].idx];
-        float x = ox + jet.x, y = oy + jet.y, f[3], r[3], u[3];
-        attitudeBasis(jet.yaw, 0, 0, f, r, u);
+        float x = ox + jet.x, y = oy + jet.y;
+        const float f[3] = {jet.fx, jet.fy, 0}, r[3] = {jet.fy, -jet.fx, 0}, u[3] = {0, 0, 1};
         float doorX = x + 13 * f[0] - 3.7f * r[0], doorY = y + 13 * f[1] - 3.7f * r[1];
         float wallX = x + 43 * f[0] - 14 * r[0], wallY = y + 43 * f[1] - 14 * r[1];
         bool bridgeFirst = hypotf(doorX - ex, doorY - ey) > sqrtf(ob[i].d);
@@ -7152,7 +7206,7 @@ static void menuView(const Menu &m, MenuView &v) {
   });
   static float cv[MAXV][3];
   for (int i = 0; i < mesh.verticesUsed; i++) {
-    float b[3] = {mesh.vertices[i][0] * sc[0], mesh.vertices[i][1] * sc[1], (mesh.vertices[i][2] - 3.5f) * sc[2]};
+    float b[3] = {mesh.vq[i][0] / 16.0f * sc[0], mesh.vq[i][1] / 16.0f * sc[1], (mesh.vq[i][2] / 16.0f - 3.5f) * sc[2]};
     for (int r = 0; r < 3; r++) cv[i][r] = M[r][0] * b[0] + M[r][1] * b[1] + M[r][2] * b[2];
   }
   float key[MAXF];
