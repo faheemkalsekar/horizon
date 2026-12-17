@@ -1,3 +1,5 @@
+static constexpr int DECK787_PANEL_TOP = 151;
+
 // Forward view from the captain's seat. Displays use the live simulator state.
 static void draw787FlightDeck(Strip &st, const View &v) {
   const Sim &s = *v.sim;
@@ -5,7 +7,7 @@ static void draw787FlightDeck(Strip &st, const View &v) {
   constexpr uint16_t bezel = RGB(27, 32, 36), screen = RGB(7, 15, 19);
   const uint16_t hud = s.deckDim ? RGB(68, 152, 104) : RGB(112, 255, 151);
   constexpr uint16_t magenta = RGB(255, 92, 218);
-  constexpr int panelY = 151, lcdY = 170, lcdH = 54;
+  constexpr int panelY = DECK787_PANEL_TOP, lcdY = 170, lcdH = 54;
   auto centre = [&](int x, int y, const char *label, uint16_t colour) {
     text(st, x - textW(label, 1) / 2, y, label, 1, colour);
   };
@@ -122,9 +124,15 @@ static void draw787FlightDeck(Strip &st, const View &v) {
     int mx = left + width / 2, my = top + height / 2;
     int start = top > st.y0 ? top : st.y0;
     int end = top + height < st.y0 + STRIP ? top + height : st.y0 + STRIP;
-    for (int y = start; y < end; ++y)
-      for (int x = left; x < left + width; ++x)
-        pset(st, x, y, (x - mx) * sb + (y - my) * cb < offset ? RGB(41, 121, 194) : RGB(133, 80, 47));
+    int slope = lroundf(sb * 256);
+    int vertical = lroundf(cb * 256);
+    int level = lroundf(offset * 256);
+    for (int y = start; y < end; ++y) {
+      int d = (left - mx) * slope + (y - my) * vertical;
+      uint16_t *row = st.buf + (y - st.y0) * W;
+      for (int x = left; x < left + width; ++x, d += slope)
+        row[x] = d < level ? RGB(41, 121, 194) : RGB(133, 80, 47);
+    }
     line(st, mx - 9, my, mx - 3, my, C_YELLOW);
     line(st, mx + 3, my, mx + 9, my, C_YELLOW);
     if (v.ils) {

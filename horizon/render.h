@@ -5005,6 +5005,9 @@ static void simView(const Sim &s0, View &v) {
       const float cell = city ? float(1 << CITY_BLOCK_SHIFT) : 200.0f;
       const int limit = city ? MAX_BUILDINGS : 28, reach = city ? 14 : 5;
       int ci = (int)floorf(ex / cell), cj = (int)floorf(ey / cell);
+      const int fields = airportCount(s);
+      Rect footprints[MAX_AIRPORTS];
+      for (int ap = 0; ap < fields; ++ap) footprints[ap] = airportFootprint(s, ap);
       for (int ring = 0; ring <= reach && nb < limit; ring++)
         for (int j = cj - ring; j <= cj + ring && nb < limit; j++)
           for (int i = ci - ring; i <= ci + ring && nb < limit; i++) {
@@ -5024,9 +5027,15 @@ static void simView(const Sim &s0, View &v) {
               town = (th & 3) != 0 && fabsf(bx - tx) < 600 && fabsf(by - ty) < 600;
               if ((g >> 16) % 100 >= (town ? 85u : 30u)) continue;
             }
+            // Reject scenery outside the view before testing roads, terrain, or airport exclusions.
+            float c[3];
+            const float maxHeight = city ? 310.0f : 57.0f;
+            cam(bx, by, maxHeight * 0.5f, c);
+            if (c[2] < -maxHeight || fabsf(c[0]) > c[2] + maxHeight * 2 ||
+                fabsf(c[1]) > c[2] * 0.75f + maxHeight * 2) continue;
             bool skip = false;
-            for (int ap = 0; ap < airportCount(s) && !skip; ap++) {
-              Rect F = airportFootprint(s, ap);
+            for (int ap = 0; ap < fields && !skip; ap++) {
+              const Rect &F = footprints[ap];
               float pad = city ? 70 : 40;
               skip = bx > F.x0 - pad && bx < F.x1 + pad && by > F.y0 - pad && by < F.y1 + pad;
             }
@@ -5039,7 +5048,8 @@ static void simView(const Sim &s0, View &v) {
                 if (bx < fminf(x0r, x1r) - 40 || bx > fmaxf(x0r, x1r) + 40 || by < fminf(y0r, y1r) - 40 || by > fmaxf(y0r, y1r) + 40) continue;
                 float dx = x1r - x0r, dy = y1r - y0r, L2 = dx * dx + dy * dy, t = L2 > 0 ? ((bx - x0r) * dx + (by - y0r) * dy) / L2 : 0;
                 t = fmaxf(0, fminf(1, t));
-                skip = hypotf(bx - (x0r + dx * t), by - (y0r + dy * t)) < 35;
+                float offX = bx - (x0r + dx * t), offY = by - (y0r + dy * t);
+                skip = offX * offX + offY * offY < 35 * 35;
               }
             if (skip || terrainHeight(s, bx, by) > 3) continue;
             float wd = town ? 16 + (g >> 22) % 20 : 9 + (g >> 22) % 10, dp = town ? 16 + (g >> 26) % 20 : 9 + (g >> 26) % 9;
@@ -5055,7 +5065,6 @@ static void simView(const Sim &s0, View &v) {
                   ht = fminf(ht, 26);
               }
             }
-            float c[3];
             cam(bx, by, ht / 2, c);
             float rad = fmaxf(fmaxf(wd, dp), ht);
             if (c[2] < -rad || fabsf(c[0]) > c[2] + rad * 1.5f || (c[2] > 0 && rad * focal < c[2] * 0.7f)) continue;
@@ -6530,6 +6539,12 @@ static void drawSim(Strip &st, const View &v, bool photoQuality = false) {
   const bool deck787 = v.sim->plane == TWINJET && v.sim->cam == CAM_COCKPIT &&
                        !v.replay && !v.sim->spotting &&
                        v.sim->phase != P_CRASHED && v.sim->phase != P_PARKED;
+  if (!photoQuality && deck787 && st.y0 >= DECK787_PANEL_TOP && !v.arrowRed && v.sim->mode != MISSION) {
+    unsigned long start = PROF_T();
+    draw787FlightDeck(st, v);
+    profHud += PROF_T() - start;
+    return;
+  }
   unsigned long t0 = PROF_T();
   // world colours for the time of day (PAL is set by simView)
   const uint16_t G1 = PAL.g1, G2 = PAL.g2, FIELD = PAL.field, FLAT = PAL.flat, HAZE = PAL.haze, ASPH = PAL.asph,
@@ -6537,6 +6552,7 @@ static void drawSim(Strip &st, const View &v, bool photoQuality = false) {
   const uint16_t *SKY = PAL.sky;
   const bool city = v.sim->location == LOC_CITY;
   const bool historic = missionIs(*v.sim, M_HISTORY) && v.sim->extra.stage;
+  const bool landingBeam = v.sim->deckLights && PAL.night && v.sim->h < 180;
   // Fade distant terrain into the sky colour at the visibility limit.
   const uint16_t BAYW = mix565(PAL.sky[4], LOCATIONS[v.sim->location].water, 150);
   const int32_t invF = v.invH < 6.4f * 1500 ? v.invH * 35 / 100 : v.invH * 60 / 100, fadeSpan = v.invH - invF;
@@ -6680,7 +6696,7 @@ static void drawSim(Strip &st, const View &v, bool photoQuality = false) {
             if ((((tx * 7) ^ (ty * 13)) & 15) == 0) c = FIELD;  // (no division per pixel)
             else c = ((tx + ty) & 1) ? G1 : G2;
           }
-          if (v.sim->deckLights && PAL.night && v.sim->h < 180) {
+          if (landingBeam) {
             int32_t dx = gx - v.px, dy = gy - v.py;
             if (abs(dx) < 360 * 64 && abs(dy) < 360 * 64) {
               float along = (dx * v.mhx + dy * v.mhy) / 64;
