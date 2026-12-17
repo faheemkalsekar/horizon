@@ -342,38 +342,49 @@ static void drawHorizon(Strip &st, const HView &v) {
 #define FOCAL 160      // pixels (90 deg horizontal FOV)
 #define RWY_HW 40.0f   // runway half width
 #define RWY_LEN 1800.0f
-// Metres relative to the northbound runway threshold. Keep runway physics shared,
-// but give each airport its own apron, taxi links, terminal and tower.
-constexpr float CONN_HW = 12.5f, TAXI_HALF = 11;
+// Metres relative to the northbound runway threshold. Every airport has the same terminal: a concourse
+// along the stands, a round hub at its south end and a second pier running south-east from the hub.
+constexpr float CONN_HW = 12.5f, TAXI_HALF = 11, APRON_CHAMFER = 110;  // half widths; cut-off north-east corner
 struct AirportLayout {
   const char *name;
-  float taxi, apronSouth, apronNorth, terminal, terminalSouth, standPitch;
-  float terminalDepth, terminalHeight, towerX, towerY, towerHeight;
-  float takeoffNorth, takeoffSouth;
-  uint16_t wall, roof, accent;
+  float taxi = 73, apronSouth = 560, apronNorth = 1240, apronEast = 430;
+  float terminal = 205, terminalSouth = 830, standPitch = 62;  // west face and south end of the concourse
+  float terminalDepth = 50, terminalHeight = 15;
+  float hubX = 232, hubY = 802, hubRadius = 36;
+  float pierX = 0.742f, pierY = -0.670f, pierLength = 190, pierWidth = 46;  // direction and size of the angled pier
+  float towerX = 455, towerY = 930, towerHeight = 49;
+  float takeoffNorth = 612, takeoffSouth = 1188;
   constexpr float gateY(int gate) const { return terminalSouth + (gate + 0.5f) * standPitch; }
-  constexpr float parkX() const { return terminal - 26; }
-  constexpr float pushLane() const { return terminal - 62; }
-  constexpr float eastEdge() const { return towerX + 25 > terminal + terminalDepth + 20 ?
-                                          towerX + 25 : terminal + terminalDepth + 20; }
+  constexpr float terminalNorth() const { return terminalSouth + 4 * standPitch; }
+  constexpr float parkX() const { return terminal - 44; }
+  constexpr float pushLane() const { return terminal - 77; }
+  constexpr float eastEdge() const { return towerX + 25; }
   constexpr float link(int n) const {
     return n == 0 ? CONN_HW : n == 1 ? takeoffNorth : n == 2 ? takeoffSouth : RWY_LEN - CONN_HW;
   }
+  bool insideTerminal(float x, float y) const {
+    if (x > terminal - 2 && x < terminal + terminalDepth + 2 && y > terminalSouth && y < terminalNorth() + 2) return true;
+    float dx = x - hubX, dy = y - hubY, along = dx * pierX + dy * pierY;
+    if (dx * dx + dy * dy < (hubRadius + 2) * (hubRadius + 2)) return true;
+    return along > 0 && along < pierLength + 36 && fabsf(dx * pierY - dy * pierX) < pierWidth * 0.5f + 2;
+  }
 };
-static constexpr AirportLayout AIRPORT_LAYOUTS[] = {
-    {"METRO INTL",       73, 340, 1380, 190, 420, 172, 46, 24, 250, 330, 49, 612, 1188,
-     RGB(185,205,220), RGB(81,114,140), RGB(73,181,221)},
-    {"PINE REGIONAL",    66, 330, 1330, 158, 465, 120, 28, 13, 190, 374, 24, 485, 1050,
-     RGB(222,218,197), RGB(61,97,71), RGB(120,177,122)},
-    {"IRONWORKS CARGO",  98, 300, 1530, 232, 478, 188, 59, 19, 305, 360, 35, 580, 1340,
-     RGB(184,174,160), RGB(102,111,120), RGB(236,145,57)},
-    {"RED MESA",        115, 365, 1490, 221, 710, 138, 38, 15, 270, 470, 31, 635, 1280,
-     RGB(225,198,158), RGB(161,79,56), RGB(235,173,108)},
-    {"CORAL ISLAND",     68, 345, 1360, 151, 606, 108, 29, 11, 203, 505, 22, 495, 1105,
-     RGB(224,237,227), RGB(26,129,139), RGB(88,218,199)},
-    {"SKYLINE INTL",    126, 249, 1590, 264, 387, 214, 58, 27, 347, 306, 63, 550, 1370,
-     RGB(197,207,218), RGB(120,151,179), RGB(164,205,246)},
-};
+static constexpr AirportLayout AIRPORT_LAYOUTS[] = {{"METRO INTL"}, {"PINE REGIONAL"}, {"IRONWORKS CARGO"},
+                                                    {"RED MESA"},   {"CORAL ISLAND"},  {"SKYLINE INTL"}};
+// Airliners parked around the terminal for scenery: position and heading, nose to the building.
+struct ParkedJet { float x, y, yaw; };
+static constexpr ParkedJet PARKED_JETS[] = {
+    {299, 861, -1.571f}, {299, 985, -1.571f}, {299, 1047, -1.571f},  // east side of the concourse
+    {203, 1123, 2.95f},  {257, 1123, -2.95f},                         // its north end
+    {333, 795, -2.405f}, {378, 755, -2.405f},                         // either side of the angled pier
+    {260, 691, 0.737f},  {305, 651, 0.737f}};
+constexpr int PARKED_JET_COUNT = sizeof PARKED_JETS / sizeof PARKED_JETS[0];
+// Jet bridges from the building (x0, y0) to an aircraft door: the four working stands, then three empty ones.
+struct JetBridge { float x0, y0, x1, y1; };
+static constexpr JetBridge JET_BRIDGES[] = {{205, 878, 174, 864.7f},  {205, 940, 174, 926.7f},  {205, 1002, 174, 988.7f},
+                                            {205, 1064, 174, 1050.7f}, {199, 815, 163, 826},    {203, 780, 176, 758},
+                                            {255, 940, 284, 921}};
+constexpr int JET_BRIDGE_COUNT = sizeof JET_BRIDGES / sizeof JET_BRIDGES[0];
 #define FREE_GATE(ap) ((ap) ? 1 : 2)  // the gate left empty for you at each airport
 #define EYE 3.0f       // cockpit height above the wheels
 constexpr float FLIGHT_CEILING = 6000.0f;  // metres
@@ -964,9 +975,9 @@ static inline bool pavedAt(const Sim &s, float x, float y) {
       for (int i = 0; i < 4; ++i) if (fabsf(ly - field.link(i)) < CONN_HW) return true;
     } else if (lx >= field.taxi - TAXI_HALF && lx < field.taxi + TAXI_HALF) {
       return true;
-    } else if (lx >= field.taxi + TAXI_HALF && lx < field.terminal - 2 &&
-               ly > field.apronSouth && ly < field.apronNorth) {
-      return true;
+    } else if (lx >= field.taxi + TAXI_HALF && lx < field.apronEast && ly > field.apronSouth && ly < field.apronNorth &&
+               lx + ly < field.apronEast + field.apronNorth - APRON_CHAMFER) {
+      return !field.insideTerminal(lx, ly);
     }
   }
   for (int i = 0; i < s.nstrips; i++)
@@ -1504,10 +1515,11 @@ static void placeAir(Sim &s, float x, float y, float h, float yaw, float v) {
 }
 static void guideFrom(Sim &s, float x, float y, float z) { s.rox = x; s.roy = y; s.roz = z; }
 
+#define ISLAND_EAST 440
 #define BAY_R 2600.0f  // the bay: an oval 2600 x 2080 m, always the last lake
 // the island in the middle of the bay (freeplay), relative to the bay's centre
 static inline bool onIsland(const Sim &s, float x, float y) {
-  return fullMap(s) && x > s.bayX - 260 && x < s.bayX + 180 && y > s.bayY - 1080 && y < s.bayY + 1080;
+  return fullMap(s) && x > s.bayX - 260 && x < s.bayX + ISLAND_EAST && y > s.bayY - 1080 && y < s.bayY + 1080;
 }
 // the aircraft carrier: an oval course round the bay at 12 m/s
 static void carrierAt(const Sim &s, float &x, float &y, float &yaw) {
@@ -3176,7 +3188,7 @@ static void simStep(Sim &s, float inR, float inP, float dt) {
     // formation: behind an airborne AI within 3 km, heading roughly the same way -> match its speed,
     // plus a bit to close in, and hold ~90 m behind it
     s.lead = -1;
-    {
+    if (s.h > 100 || s.vs >= 0) {  // not while landing: departing traffic would drag you down the runway
       float fx = sinf(s.yaw), fy = cosf(s.yaw), best = 3000;
       for (int i = 0; i < s.nai; i++) {
         const Sim::Ai &a = s.ai[i];
@@ -3769,8 +3781,8 @@ struct Spr {
 #define MAX_SPR 72
 // screen-space triangle of a 3D object (aircraft, buildings) or the own aircraft's ground shadow
 struct PTri { float x[3], y[3]; int16_t ya, yb; uint16_t c; };
-#define MAX_WORLD_TRI 600
-#define MAX_TRI 820
+#define MAX_WORLD_TRI 760
+#define MAX_TRI 980
 #define MAX_SHADOW 24
 
 // Everything needed to draw one frame, computed once per frame.
@@ -4139,6 +4151,13 @@ static const Sim &replaySim(const Sim &s0) {
   t.phase = a.rollout ? P_ROLLOUT : P_AIR;
   t.cam = CAM_REPLAY;
   return t;
+}
+
+// Trucks go up and down the service road behind the stands.
+static void apronVehicle(const AirportLayout &field, float clock, int ap, int k, float &x, float &y) {
+  float len = field.apronNorth - field.apronSouth - 80, p = fmodf(clock * 6 + k * 290 + ap * 77, 2 * len);
+  x = field.taxi + TAXI_HALF + (p < len ? 18 : 24);
+  y = field.apronSouth + 40 + (p < len ? p : 2 * len - p);
 }
 
 static void simView(const Sim &s0, View &v) {
@@ -4670,7 +4689,7 @@ static void simView(const Sim &s0, View &v) {
       poly(w, 4, side, v.tri, v.ntri, MAX_WORLD_TRI);
     }
     const float w[4][3] = {{P[0][0], P[0][1], z1}, {P[1][0], P[1][1], z1}, {P[2][0], P[2][1], z1}, {P[3][0], P[3][1], z1}};
-    poly(w, 4, top, v.tri, v.ntri, MAX_WORLD_TRI);
+    if (ez > z1) poly(w, 4, top, v.tri, v.ntri, MAX_WORLD_TRI);
   };
   auto box = [&](float x0, float x1, float y0, float y1, float z0, float z1, uint16_t cw, uint16_t ce,
                  uint16_t cns, uint16_t ct) {
@@ -4713,7 +4732,7 @@ static void simView(const Sim &s0, View &v) {
   // Airliner at (px, py, pz) with body axes MF/MR/MU: vertices go straight to camera space once,
   // hidden hull faces are culled, the rest drawn far to near.
   auto model = [&](float px, float py, float pz, const float *MF, const float *MR, const float *MU, PTri *out,
-                   int &cnt, int maxc, bool shadow, uint8_t id, uint8_t livery = 0, bool ghost = false, float gearF = 0) {
+                   int &cnt, int maxc, bool shadow, uint8_t id, uint8_t livery = 0, bool ghost = false, float gearF = 0, int lodPixels = 22) {
     const AircraftMesh &mesh = aircraftMesh(id);
     const Plane &shape = PLANES[id];
     const float scale[] = {shape.length, shape.span, shape.height};
@@ -4739,8 +4758,8 @@ static void simView(const Sim &s0, View &v) {
     for (int i = 0; i < 3; i++)
       for (int j = 0; j < 3; j++) Kq[i][j] = (int32_t)lroundf(K[i][j] * 1024);
     (void)o;
-    // far away (under ~22 px across): hull, wings and tail only - no engines, no windows
-    bool lod = o16[2] > 0 && focal * 18 * 16 * fmaxf(shape.length, shape.span) < o16[2] * 22;
+    // far away (under ~22 px across, more for parked scenery): hull, wings and tail only - no engines, no windows
+    bool lod = o16[2] > 0 && focal * 18 * 16 * fmaxf(shape.length, shape.span) < o16[2] * lodPixels;
     int nVerts = lod ? mesh.coreVertices : mesh.verticesUsed, nFaces = lod ? mesh.coreFaces : mesh.facesUsed;
     static int32_t cv[MAXV][3];
     for (int k = 0; k < nVerts; k++) {
@@ -4834,6 +4853,7 @@ static void simView(const Sim &s0, View &v) {
               pz + f * MF[2] + r * MR[2] + u * MU[2], strobe && i < 2 ? RGB(255, 255, 255) : LC[i], true);
       }
     }
+    const uint16_t shade = shadow && pavedAt(s, px, py) ? RGB(58, 56, 54) : RGB(40, 75, 35);
     if (shadow && pz < 400)
       for (int fi = 0; fi < mesh.facesUsed; fi++) {
         const MFace &f = mesh.faces[fi];
@@ -4844,7 +4864,7 @@ static void simView(const Sim &s0, View &v) {
           for (int i = 0; i < 2; i++) w[k][i] = (i ? py : px) + m[0] * shape.length * MF[i] + m[1] * shape.span * MR[i] + m[2] * shape.height * MU[i];
           w[k][2] = 0.05f;
         }
-        poly(w, f.n, RGB(40, 75, 35), v.shadow, v.nshadow, MAX_SHADOW);
+        poly(w, f.n, shade, v.shadow, v.nshadow, MAX_SHADOW);
       }
   };
 
@@ -4978,7 +4998,9 @@ static void simView(const Sim &s0, View &v) {
   {
     struct Obj { float d; uint8_t kind, idx, ap; };
     constexpr int MAX_BUILDINGS = 44;
-    Obj ob[MAX_AIRPORTS * 8 + MAX_AIRPORTS * 2 + MAX_BUILDINGS + 48];
+    constexpr int MAX_OBJ = MAX_AIRPORTS * 12 + 32 + MAX_BUILDINGS + 48;
+    Obj ob[MAX_OBJ];
+    constexpr int PIER_PARTS = 3, TERMINAL_PARTS = 4 + 1 + PIER_PARTS + 1;  // concourse, hub, pier, its end block
     struct Bld { float x0, x1, y0, y1, h; } bld[MAX_BUILDINGS];
     int nb = 0;
     int no = 0;
@@ -4994,21 +5016,35 @@ static void simView(const Sim &s0, View &v) {
         float c[3];
         cam(cx_, cy_, cz_, c);
         if (c[2] < -rad || fabsf(c[0]) > c[2] + rad * 1.5f || fabsf(c[1]) > c[2] * 0.75f + rad * 1.3f) return;
-        if (c[2] > 0 && rad * focal < c[2]) return;
+        if ((c[2] > 0 && rad * focal < c[2]) || no >= MAX_OBJ - MAX_BUILDINGS - 48) return;
         ob[no++] = {(cx_ - ex) * (cx_ - ex) + (cy_ - ey) * (cy_ - ey), kind, idx, (uint8_t)ap};
       };
-      for (int i = 0; i < (historic ? 2 : 4); i++) {
-        float cy_ = oy + field.gateY(i);
-        add(0, i, ox + field.terminal + field.terminalDepth * 0.5f, cy_,
-            field.terminalHeight * 0.5f, fmaxf(field.standPitch, field.terminalDepth) * 0.6f);
+      if (historic) {
+        for (int i = 0; i < 2; i++) add(0, i, ox + field.terminal + 18, oy + field.gateY(i), 5, 40);
+        continue;
       }
-      if (!historic) add(2, 0, ox + field.towerX, oy + field.towerY, field.towerHeight * 0.5f, field.towerHeight * 0.55f);
-      if (!historic && hypotf(ox + field.terminal - ex, oy + 750 - ey) < 2500)
+      for (int i = 0; i < 4; i++)
+        add(0, i, ox + field.terminal + field.terminalDepth * 0.5f, oy + field.gateY(i), field.terminalHeight * 0.5f, 42);
+      add(0, 4, ox + field.hubX, oy + field.hubY, 10, field.hubRadius + 4);
+      for (int i = 0; i <= PIER_PARTS; i++) {
+        float along = i < PIER_PARTS ? 28 + (i + 0.5f) * (field.pierLength - 28) / PIER_PARTS : field.pierLength + 17;
+        add(0, 5 + i, ox + field.hubX + field.pierX * along, oy + field.hubY + field.pierY * along, 8, 40);
+      }
+      add(2, 0, ox + field.towerX, oy + field.towerY, field.towerHeight * 0.5f, field.towerHeight * 0.55f);
+      if (hypotf(ox + field.hubX - ex, oy + field.hubY - ey) < 2500) {
         for (int k = 0; k < 3; k++) {
-          float len = field.apronNorth - field.apronSouth - 80;
-          float p = fmodf(s.clockT * 6 + k * 290 + ap * 77, 2 * len);
-          add(4, k, ox + field.pushLane() - 8 + k * 6, oy + field.apronSouth + 40 + (p < len ? p : 2 * len - p), 2, 8);
+          float vx, vy;
+          apronVehicle(field, s.clockT, ap, k, vx, vy);
+          add(4, k, ox + vx, oy + vy, 2, 8);
         }
+        // at ground level the terminal hides whatever is parked on its far side
+        bool low = ez < field.terminalHeight && ey > oy + field.terminalSouth && ey < oy + field.terminalNorth();
+        bool westSide = low && ex < ox + field.terminal, eastSide = low && ex > ox + field.terminal + field.terminalDepth;
+        for (int i = 0; i < PARKED_JET_COUNT; i++)
+          if (!(westSide && (i < 3 || i == 5 || i == 6))) add(12, i, ox + PARKED_JETS[i].x, oy + PARKED_JETS[i].y, 4, 26);
+        for (int i = 0; i < JET_BRIDGE_COUNT; i++)
+          if (!(westSide && i == 6) && !(eastSide && i < 6)) add(13, i, ox + (JET_BRIDGES[i].x0 + JET_BRIDGES[i].x1) * 0.5f, oy + (JET_BRIDGES[i].y0 + JET_BRIDGES[i].y1) * 0.5f, 5, 20);
+      }
     }
     if (missionIs(s, M_PHOTO_SURVEY)) {
       for (int i = 0; i < SURVEY_COUNT; ++i) {
@@ -5146,71 +5182,126 @@ static void simView(const Sim &s0, View &v) {
       while (j >= 0 && ob[j].d < k.d) { ob[j + 1] = ob[j]; j--; }
       ob[j + 1] = k;
     }
-    static constexpr uint16_t GLASS = RGB(45, 70, 105), JB = RGB(200, 200, 205), JB_S = RGB(150, 150, 158);
+    static constexpr uint16_t GLASS = RGB(45, 70, 105), JB = RGB(206, 206, 203), JB_S = RGB(158, 158, 156),
+                              WALL = RGB(206, 204, 196), WALL_S = RGB(168, 167, 161), ROOF = RGB(188, 190, 190),
+                              SKYLIGHT = RGB(66, 70, 74);
+    const uint16_t windows = PAL.night ? RGB(255, 213, 135) : RGB(62, 92, 120);
+    // A straight stretch of terminal: pale walls, a window band and a row of dark skylights along the roof.
+    auto pier = [&](float px, float py, float ax, float ay, float len, float wid, float h, int skylights, bool ends) {
+      float along = (ex - px) * ax + (ey - py) * ay, across = (ex - px) * ay - (ey - py) * ax;
+      bool detail = fabsf(along) + fabsf(across) < 1800;
+      auto face = [&](float a0, float b0, float a1, float b1, float z0, float z1, uint16_t color, bool lit) {
+        quad(px + ax * a0 + ay * b0, py + ay * a0 - ax * b0, z0, px + ax * a1 + ay * b1, py + ay * a1 - ax * b1, z0,
+             px + ax * a1 + ay * b1, py + ay * a1 - ax * b1, z1, px + ax * a0 + ay * b0, py + ay * a0 - ax * b0, z1, color, lit);
+      };
+      auto flat = [&](float a0, float b0, float a1, float b1, float z, uint16_t color, bool lit) {
+        quad(px + ax * a0 + ay * b0, py + ay * a0 - ax * b0, z, px + ax * a1 + ay * b0, py + ay * a1 - ax * b0, z,
+             px + ax * a1 + ay * b1, py + ay * a1 - ax * b1, z, px + ax * a0 + ay * b1, py + ay * a0 - ax * b1, z, color, lit);
+      };
+      const float L = len * 0.5f, B = wid * 0.5f;
+      for (int side = -1; side <= 1; side += 2) {
+        if (across * side > B) {
+          face(-L, B * side, L, B * side, 0, h, side * ax > 0 ? WALL_S : WALL, false);
+          if (detail) face(-L, (B + 0.2f) * side, L, (B + 0.2f) * side, 5, h - 3.5f, windows, PAL.night);
+        }
+        if (ends && along * side > L) {
+          face(L * side, -B, L * side, B, 0, h, WALL_S, false);
+          if (detail) face((L + 0.2f) * side, -B + 4, (L + 0.2f) * side, B - 4, 5, h - 3.5f, windows, PAL.night);
+        }
+      }
+      if (ez <= h) return;
+      flat(-L, -B, L, B, h, ROOF, false);
+      for (int i = 0; detail && i < skylights; i++) {
+        float a = -L + (i + 0.5f) * len / skylights, half = len / skylights * 0.38f;
+        flat(a - half, -8, a + half, 6, h + 0.1f, PAL.night ? RGB(196, 158, 92) : SKYLIGHT, PAL.night);
+      }
+    };
+    // Regular prism with n sides (even): the walls facing the eye, then the roof.
+    auto drum = [&](float px, float py, int n, float r, float z0, float z1, uint16_t wall, uint16_t roof, bool band) {
+      float c[12][2];
+      for (int i = 0; i < n; i++) {
+        float a = (i + 0.5f) * 2 * (float)M_PI / n;
+        c[i][0] = px + r * sinf(a);
+        c[i][1] = py + r * cosf(a);
+      }
+      for (int i = 0; i < n; i++) {
+        const float *a = c[i], *b = c[(i + 1) % n];
+        float mx = (a[0] + b[0]) * 0.5f, my = (a[1] + b[1]) * 0.5f;
+        if ((mx - px) * (ex - mx) + (my - py) * (ey - my) <= 0) continue;
+        quad(a[0], a[1], z0, b[0], b[1], z0, b[0], b[1], z1, a[0], a[1], z1, dim565(wall, 206 + 46 * (mx < px)));
+        if (band) {
+          float ox_ = (mx - px) * 0.01f, oy_ = (my - py) * 0.01f;
+          quad(a[0] + ox_, a[1] + oy_, z0 + 5, b[0] + ox_, b[1] + oy_, z0 + 5, b[0] + ox_, b[1] + oy_, z1 - 4,
+               a[0] + ox_, a[1] + oy_, z1 - 4, windows, PAL.night);
+        }
+      }
+      for (int i = 1; ez > z1 && i + 2 < n; i += 2)
+        quad(c[0][0], c[0][1], z1, c[i][0], c[i][1], z1, c[i + 1][0], c[i + 1][1], z1, c[i + 2][0], c[i + 2][1], z1, roof);
+    };
+    auto jetBridge = [&](float x0, float y0, float x1, float y1) {
+      float dx = x1 - x0, dy = y1 - y0, yaw = atan2f(dx, dy), len = hypotf(dx, dy);
+      if (fabsf(ex - x1) + fabsf(ey - y1) < 260) obox(x1 - dx * 0.2f, y1 - dy * 0.2f, yaw, 1.2f, 1.2f, 0, 3.6f, JB_S, JB_S);  // wheeled leg
+      obox((x0 + x1) * 0.5f, (y0 + y1) * 0.5f, yaw, len, 3.2f, 3.6f, 6.6f, JB, JB_S);
+      if (fabsf(ex - x1) + fabsf(ey - y1) < 260) obox(x1, y1, yaw, 4.5f, 4.6f, 3.4f, 7, JB, JB_S);  // cab at the door
+    };
+    // Over the triangle budget: leave out the farthest parked jets and city blocks, never what's close to you.
+    auto cost = [&](const Obj &o) {
+      if (o.kind == 12) return o.d < 150 * 150 ? 130 : 46;
+      if (o.kind == 1) return o.d < 260 * 260 ? 130 : 46;
+      return o.kind == 0 ? (o.idx == 4 ? 60 : 22) : o.kind == 3 ? 6 : o.kind == 13 ? 8 : 12;
+    };
+    int budget = MAX_WORLD_TRI + 90;  // the costs are upper estimates
+    for (int i = 0; i < no; i++) budget -= cost(ob[i]);
     v.ngrp = 0;
     for (int i = 0; i < no; i++) {
+      if (budget < 0 && (ob[i].kind == 12 || ob[i].kind == 3)) { budget += cost(ob[i]); continue; }
       if (v.ngrp < 95) { v.grpStart[v.ngrp] = v.ntri; v.grpZ[v.ngrp] = sqrtf(ob[i].d); v.ngrp++; }
       float ox, oy;
       int ap = ob[i].ap;
       airportOrigin(s, ap, ox, oy);
       const AirportLayout &field = AIRPORT_LAYOUTS[ap];
       if (ob[i].kind == 0) {
-        int stand = ob[i].idx;
-        float center = oy + field.gateY(stand);
-        float half = field.standPitch * 0.5f;
-        float tx = ox + field.terminal, farX = tx + field.terminalDepth;
-        float gap = ap == 1 ? 11 : ap == 2 ? 6 : ap == ISLAND_AP ? 14 : 0;
-        float y0 = center - half + gap, y1 = center + half - gap;
+        int part = ob[i].idx;
         if (missionIs(s, M_HISTORY) && s.extra.stage) {
+          float tx = ox + field.terminal, center = oy + field.gateY(part);
           auto wood = RGB(154,106,62), dark = RGB(87,61,43), roof = RGB(92,109,94);
-          box(tx, tx + 37, center - 32, center + 32, 0, 8, wood, dark, wood, roof);
-          box(tx + 8, tx + 29, center - 31, center + 31, 8, 11, wood, dark, wood, roof);
+          box(tx, tx + 37, center - 30, center + 30, 0, 8, wood, dark, wood, roof);
+          box(tx + 8, tx + 29, center - 29, center + 29, 8, 11, wood, dark, wood, roof);
           continue;
         }
-        float h = field.terminalHeight;
-        if (ap == 0 && (stand == 1 || stand == 2)) h += 6;
-        if (ap == 5 && (stand == 0 || stand == 3)) h -= 5;
-        uint16_t wallDark = dim565(field.wall, 179), wallSide = dim565(field.wall, 219);
-        box(tx, farX, y0, y1, 0, h, field.wall, wallDark, wallSide, field.roof);
-        if (ap == 0 || ap == 5) {  // high central hall, stepped roof above the apron facade
-          box(tx + 9, farX - 6, y0 + 3, y1 - 3, h, h + (ap == 5 ? 5 : 2),
-              wallSide, wallDark, wallSide, field.accent);
-        } else if (ap == 2 || ap == 3 || ap == ISLAND_AP) {  // freight sheds, red gables, island pavilions
-          float ridge = (tx + farX) * 0.5f, top = h + (ap == 2 ? 4 : ap == 3 ? 8 : 4);
-          quad(tx, y0, h, tx, y1, h, ridge, y1, top, ridge, y0, top, field.roof);
-          quad(ridge, y0, top, ridge, y1, top, farX, y1, h, farX, y0, h, dim565(field.roof, 186));
-          const float nearGable[3][3] = {{tx,y0,h}, {farX,y0,h}, {ridge,y0,top}};
-          const float farGable[3][3] = {{tx,y1,h}, {farX,y1,h}, {ridge,y1,top}};
-          poly(nearGable, 3, wallSide, v.tri, v.ntri, MAX_WORLD_TRI);
-          poly(farGable, 3, wallSide, v.tri, v.ntri, MAX_WORLD_TRI);
-        } else {  // low regional sheds with coloured eaves
-          box(tx - 2, farX + 2, y0 - 2, y1 + 2, h, h + 1.3f, field.roof, field.roof, field.roof, field.accent);
+        float hx = ox + field.hubX, hy = oy + field.hubY;
+        if (part < 4) {
+          pier(ox + field.terminal + field.terminalDepth * 0.5f, oy + field.gateY(part), 0, 1, field.standPitch,
+               field.terminalDepth, field.terminalHeight, part < 3 ? 4 : 0, part == 3);
+        } else if (part == 4) {  // the round hub, with a raised drum and a glass lantern in the middle
+          auto middle = [&] {
+            drum(hx, hy, 8, 16, 19, 23, WALL, ROOF, false);
+            if (ez > 23) drum(hx, hy, 8, 10, 23, 23.1f, SKYLIGHT, PAL.night ? RGB(196, 158, 92) : SKYLIGHT, false);
+          };
+          if (ez <= 19) middle();
+          drum(hx, hy, 12, field.hubRadius, 0, 19, WALL, RGB(176, 178, 177), true);
+          if (ez > 19) middle();
+        } else if (part < 5 + PIER_PARTS) {
+          float len = (field.pierLength - 28) / PIER_PARTS, along = 28 + (part - 4.5f) * len;
+          pier(hx + field.pierX * along, hy + field.pierY * along, field.pierX, field.pierY, len, field.pierWidth,
+               field.terminalHeight, 4, false);
+        } else {  // check-in hall at the landside end
+          float along = field.pierLength + 17;
+          pier(hx + field.pierX * along, hy + field.pierY * along, field.pierX, field.pierY, 34, 72, 20, 0, true);
         }
-        if (ex < tx) {
-          float x = tx - 0.13f;
-          if (ap == 2) {
-            // Tall loading doors instead of passenger jet bridges.
-            for (int k = -1; k <= 1; ++k) {
-              float door = center + k * half * 0.52f;
-              quad(x, door - 12, 0.2f, x, door + 12, 0.2f, x, door + 12, 12, x, door - 12, 12, field.roof);
-              quad(x - 0.04f, door - 12, 10.8f, x - 0.04f, door + 12, 10.8f,
-                   x - 0.04f, door + 12, 12, x - 0.04f, door - 12, 12, field.accent);
-            }
-          } else {
-            float bottom = ap == 0 || ap == 5 ? 7 : 3.2f;
-            float top = h - 3;
-            uint16_t glass = PAL.night ? RGB(255,213,135) : mix565(GLASS, field.accent, ap == 0 || ap == 5 ? 95 : 55);
-            quad(x, y0 + 4, bottom, x, y1 - 4, bottom, x, y1 - 4, top, x, y0 + 4, top, glass, PAL.night);
-            if (ap == 0 || ap == 5) {
-              float divider = (top + bottom) * 0.5f;
-              quad(x - 0.04f, y0 + 2, divider, x - 0.04f, y1 - 2, divider,
-                   x - 0.04f, y1 - 2, divider + 1.1f, x - 0.04f, y0 + 2, divider + 1.1f, field.wall);
-              float bridge = tx - 12;
-              box(bridge + 1.5f, bridge + 2.5f, center + 3.3f, center + 4.3f, 0, 3.6f, JB_S, JB_S, JB_S, JB_S);
-              box(bridge, tx, center + 2.3f, center + 5.3f, 3.6f, 6.4f, JB, JB_S, JB_S, JB);
-            }
-          }
-        }
+      } else if (ob[i].kind == 12) {  // airliner parked for scenery, with its jet bridge
+        const ParkedJet &jet = PARKED_JETS[ob[i].idx];
+        float x = ox + jet.x, y = oy + jet.y, f[3], r[3], u[3];
+        attitudeBasis(jet.yaw, 0, 0, f, r, u);
+        float doorX = x + 13 * f[0] - 3.7f * r[0], doorY = y + 13 * f[1] - 3.7f * r[1];
+        float wallX = x + 43 * f[0] - 14 * r[0], wallY = y + 43 * f[1] - 14 * r[1];
+        bool bridgeFirst = hypotf(doorX - ex, doorY - ey) > sqrtf(ob[i].d);
+        if (bridgeFirst) jetBridge(wallX, wallY, doorX, doorY);
+        model(x, y, 0, f, r, u, v.tri, v.ntri, MAX_WORLD_TRI, false, TWINJET, ob[i].idx % 3, false, ob[i].d < 150 * 150, 48);
+        if (!bridgeFirst) jetBridge(wallX, wallY, doorX, doorY);
+      } else if (ob[i].kind == 13) {
+        const JetBridge &bridge = JET_BRIDGES[ob[i].idx];
+        jetBridge(ox + bridge.x0, oy + bridge.y0, ox + bridge.x1, oy + bridge.y1);
       } else if (ob[i].kind == 10) {
         const auto &mark = SURVEY[ob[i].idx];
         float x = mark.x, y = mark.y, z = terrainHeight(s, x, y);
@@ -5298,8 +5389,10 @@ static void simView(const Sim &s0, View &v) {
         obox(bx - sinf(yaw) * 2, by - cosf(yaw) * 2, yaw, 5, 3, 1.6f, 3.4f, RGB(230, 232, 238), RGB(60, 90, 140));
       } else if (ob[i].kind == 4) {  // apron vehicle
         int k = ob[i].idx;
-        float len = field.apronNorth - field.apronSouth - 80, p = fmodf(s.clockT * 6 + k * 290 + ap * 77, 2 * len);
-        float vx = ox + field.pushLane() - 8 + k * 6, vy = oy + field.apronSouth + 40 + (p < len ? p : 2 * len - p);
+        float vx, vy;
+        apronVehicle(field, s.clockT, ap, k, vx, vy);
+        vx += ox;
+        vy += oy;
         uint16_t c = k == 0 ? RGB(235, 200, 40) : RGB(225, 228, 235), cs = k == 0 ? RGB(185, 150, 25) : RGB(170, 175, 185);
         box(vx - 1.3f, vx + 1.3f, vy - (k ? 2.5f : 4), vy + (k ? 2.5f : 4), 0, k ? 2 : 3, c, cs, cs, c);
       } else if (ob[i].kind == 3) {  // city block: concrete, lit windows at night
@@ -5323,14 +5416,9 @@ static void simView(const Sim &s0, View &v) {
               !nearAI || a.state == AI_CRUISE || (a.state == AI_TAKEOFF && a.h > 50) ? 0 : 1);
       } else if (ob[i].kind == 2) {
         float tx = ox + field.towerX, ty = oy + field.towerY, h = field.towerHeight;
-        float shaft = ap == 0 || ap == 5 ? 4.5f : 3.5f, cab = ap == ISLAND_AP ? 7 : shaft + 4;
-        float cabHeight = ap == 5 ? 9 : 6;
-        box(tx - shaft, tx + shaft, ty - shaft, ty + shaft, 0, h - cabHeight,
-            field.wall, dim565(field.wall, 170), dim565(field.wall, 211), field.roof);
-        box(tx - cab, tx + cab, ty - cab, ty + cab, h - cabHeight, h,
-            GLASS, GLASS, GLASS, field.accent);
-        box(tx - cab - 1, tx + cab + 1, ty - cab - 1, ty + cab + 1,
-            h - 1, h + 0.75f, field.accent, field.roof, field.accent, field.roof);
+        box(tx - 4.5f, tx + 4.5f, ty - 4.5f, ty + 4.5f, 0, h - 6, WALL, dim565(WALL, 170), WALL_S, ROOF);
+        box(tx - 8, tx + 8, ty - 8, ty + 8, h - 6, h, GLASS, GLASS, GLASS, ROOF);
+        box(tx - 9, tx + 9, ty - 9, ty + 9, h - 1, h + 0.75f, ROOF, WALL_S, ROOF, ROOF);
       }
     }
   }
@@ -6296,10 +6384,10 @@ static void drawMinimap(Strip &st, const View &v, int MX = W - 86, int MY = H - 
       const AirportLayout &field = AIRPORT_LAYOUTS[ap];
       float west, south, east, north;
       P(a.x + field.taxi, a.y + field.apronSouth, west, south);
-      P(a.x + field.terminal + field.terminalDepth, a.y + field.apronNorth, east, north);
+      P(a.x + field.apronEast, a.y + field.apronNorth, east, north);
       if (inside(west, south) && inside(east, north))
         fillRect(st, lroundf(west), lroundf(north), fmaxf(2, east - west),
-                 fmaxf(2, south - north), field.accent);
+                 fmaxf(2, south - north), RGB(170, 163, 148));
     }
     if (!ap && !(missionIs(s, M_HISTORY) && s.extra.stage)) {
       float west = a.x + RWY2_X;
@@ -6418,20 +6506,21 @@ static void drawExtraReview(Strip &st, const Sim &s) {
   }
 }
 
+// The airport layout in 1/64 m for the ground pass.
 struct AirportGround {
-  int32_t inner, outer, taxi, apronSouth, apronNorth, terminal, gateStart;
-  int32_t pitch, apronStripeEnd, east;
+  int32_t inner, outer, taxi, apronSouth, apronNorth, apronEast, corner, gateStart, gateEnd, pitch, leadWest, leadEast, east;
+  int32_t lotSouth, lotNorth;
   int32_t links[4];
   constexpr AirportGround(const AirportLayout &f)
-      : inner((f.taxi - TAXI_HALF) * 64), outer((f.taxi + TAXI_HALF) * 64),
-        taxi(f.taxi * 64), apronSouth(f.apronSouth * 64), apronNorth(f.apronNorth * 64),
-        terminal(f.terminal * 64), gateStart(f.terminalSouth * 64), pitch(f.standPitch * 64),
-        apronStripeEnd((f.terminalSouth + f.standPitch * 4) * 64), east(f.eastEdge() * 64),
+      : inner((f.taxi - TAXI_HALF) * 64), outer((f.taxi + TAXI_HALF) * 64), taxi(f.taxi * 64),
+        apronSouth(f.apronSouth * 64), apronNorth(f.apronNorth * 64), apronEast(f.apronEast * 64),
+        corner((f.apronEast + f.apronNorth - APRON_CHAMFER) * 64), gateStart(f.terminalSouth * 64),
+        gateEnd(f.terminalNorth() * 64), pitch(f.standPitch * 64), leadWest((f.terminal - 10) * 64),
+        leadEast((f.terminal + f.terminalDepth + 10) * 64), east(f.eastEdge() * 64), lotSouth(660 * 64), lotNorth(880 * 64),
         links{int32_t(f.link(0) * 64), int32_t(f.link(1) * 64),
               int32_t(f.link(2) * 64), int32_t(f.link(3) * 64)} {}
 };
-static constexpr AirportGround AIRPORT_GROUND[] = {AIRPORT_LAYOUTS[0], AIRPORT_LAYOUTS[1], AIRPORT_LAYOUTS[2],
-                                                  AIRPORT_LAYOUTS[3], AIRPORT_LAYOUTS[4], AIRPORT_LAYOUTS[5]};
+static constexpr AirportGround AIRPORT_GROUND = AIRPORT_LAYOUTS[0];
 
 static void drawSim(Strip &st, const View &v, bool photoQuality = false) {
   const bool flightDeck = v.sim->cam == CAM_COCKPIT &&
@@ -6455,11 +6544,15 @@ static void drawSim(Strip &st, const View &v, bool photoQuality = false) {
   const uint16_t BAYW = mix565(PAL.sky[4], LOCATIONS[v.sim->location].water, 150);
   const int32_t invF = v.invH < 6.4f * 1500 ? v.invH * 35 / 100 : v.invH * 60 / 100, fadeSpan = v.invH - invF;
   constexpr int FADE_STEPS = 16;
-  const uint16_t FB[9] = {G1, G2, FIELD, FLAT, ASPH, STRIPE, TAXI, TAXI_Y, PAL.cloudW};
-  uint16_t FD[FADE_STEPS + 1][9];
+  // concrete apron with darker weathered slabs, and the service road round it
+  const uint16_t CONCRETE = dim565(RGB(172, 163, 147), PAL.light), SLAB = dim565(RGB(157, 148, 132), PAL.light),
+                 ROAD = dim565(RGB(108, 104, 98), PAL.light);
+  constexpr int FADED = 12;
+  const uint16_t FB[FADED] = {G1, G2, FIELD, FLAT, ASPH, STRIPE, TAXI, TAXI_Y, PAL.cloudW, CONCRETE, SLAB, ROAD};
+  uint16_t FD[FADE_STEPS + 1][FADED];
   if (fadeSpan > 0)
     for (int l = 0; l <= FADE_STEPS; l++)
-      for (int k = 0; k < 9; k++) FD[l][k] = mix565(FB[k], HAZE, l * 256 / FADE_STEPS);
+      for (int k = 0; k < FADED; k++) FD[l][k] = mix565(FB[k], HAZE, l * 256 / FADE_STEPS);
   constexpr int32_t CHW = CONN_HW * 64;
   const int32_t f = v.focal;
   const int32_t RW = (int32_t)(RWY_HW * 64), RL = (int32_t)(RWY_LEN * 64), R2C = (int32_t)(RWY2_X * 64);
@@ -6503,7 +6596,7 @@ static void drawSim(Strip &st, const View &v, bool photoQuality = false) {
           bool cityAirport = false;
           for (int ap = 0; ap < v.nfields; ap++) {
             const auto &field = v.fields[ap];
-            const AirportGround &layout = AIRPORT_GROUND[field.id];
+            const AirportGround &layout = AIRPORT_GROUND;
             ly = gy - field.y;
             lx = gx - field.x;
             const int32_t west = field.id == 0 ? R2C - RW : -RW;
@@ -6514,7 +6607,7 @@ static void drawSim(Strip &st, const View &v, bool photoQuality = false) {
               break;
             }
           }
-          uint8_t surf = 0;  // 0 grass, 1 runway, 2 taxiway/apron, 3 yellow taxi line
+          uint8_t surf = 0;  // 0 grass, 1 runway, 2 taxiway, 3 yellow taxi line, 4 apron, 5 service road, 6 car park
           if (ground) {
             if (lx < RW && lx > -RW) surf = 1;
             else if (lx <= -RW) {
@@ -6531,13 +6624,23 @@ static void drawSim(Strip &st, const View &v, bool photoQuality = false) {
               } else if (lx < ground->outer) {
                 int32_t d = lx - ground->taxi;
                 surf = d > -lw && d < lw ? 3 : 2;
-              } else if (lx < ground->terminal - 2 * 64 && ly > ground->apronSouth && ly < ground->apronNorth) {
-                surf = 2;
-                if (lx < ground->terminal - 10 * 64 && ly > ground->gateStart && ly < ground->apronStripeEnd) {
-                  int32_t m = (ly - ground->gateStart) % ground->pitch - ground->pitch / 2;
-                  if (m > -lw && m < lw) surf = 3;
+              } else if (lx < ground->apronEast && ly > ground->apronSouth && ly < ground->apronNorth) {
+                int32_t edge = lx - ground->outer, d = ground->apronEast - lx;  // distance in from the nearest edge
+                if (d < edge) edge = d;
+                d = ly - ground->apronSouth;
+                if (d < edge) edge = d;
+                d = ground->apronNorth - ly;
+                if (d < edge) edge = d;
+                d = (ground->corner - lx - ly) * 3 / 4;
+                if (d < edge) edge = d;
+                if (edge > 0) {
+                  surf = edge > 14 * 64 && edge < 28 * 64 ? 5 : 4;
+                  if ((lx < ground->leadWest || (lx > ground->leadEast && edge > 28 * 64)) && ly > ground->gateStart && ly < ground->gateEnd) {
+                    int32_t m = (ly - ground->gateStart) % ground->pitch - ground->pitch / 2;
+                    if (m > -lw && m < lw) surf = 3;
+                  }
                 }
-              }
+              } else if (lx > ground->apronEast + 6 * 64 && ly > ground->lotSouth && ly < ground->lotNorth) surf = 6;
             }
           }
           if (surf == 1) {
@@ -6568,11 +6671,20 @@ static void drawSim(Strip &st, const View &v, bool photoQuality = false) {
             c = historic ? RGB(124,115,79) : TAXI;
           } else if (surf == 3) {
             c = historic ? RGB(143,131,82) : TAXI_Y;
+          } else if (surf == 4) {
+            int32_t tx = gx >> 10, ty = gy >> 10;  // 16 m slabs
+            c = historic ? RGB(124,115,79) : inv < v.invA && (((tx * 7) ^ (ty * 13)) & 7) < 2 ? SLAB : CONCRETE;
+          } else if (surf == 5) {
+            c = historic ? RGB(124,115,79) : ROAD;
+          } else if (surf == 6) {  // rows of parked cars
+            uint32_t h = (uint32_t)((gx >> 8) * 31) ^ (uint32_t)((gy >> 7) * 17);
+            bool car = !historic && inv < v.invA && ((gx >> 8) % 3) && ((gy >> 7) & 1) && (h & 3);
+            c = historic ? G1 : !car ? ROAD : dim565(h & 4 ? RGB(206, 148, 82) : RGB(214, 214, 210), PAL.light);
           } else if (v.bayOn && abs(gx - v.bayXq) < (int32_t)(BAY_R * 64) && abs(gy - v.bayYq) < (int32_t)(BAY_R * 0.8f * 64)) {
             // the bay: an oval of water, with the island in the middle
             int64_t dx = (gx - v.bayXq) >> 6, dy = (gy - v.bayYq) >> 6;
             const int64_t A2 = (int64_t)(BAY_R * BAY_R), B2 = (int64_t)(BAY_R * 0.8f * BAY_R * 0.8f);
-            bool island = v.island && dx > -260 && dx < 180 && dy > -1080 && dy < 1080;
+            bool island = v.island && dx > -260 && dx < ISLAND_EAST && dy > -1080 && dy < 1080;
             if (!island && dx * dx * B2 + dy * dy * A2 < A2 * B2) c = BAYW;
             else if (inv > v.invA) c = FLAT;
             else c = (((gx >> 11) + (gy >> 11)) & 1) ? G1 : G2;
@@ -6610,7 +6722,7 @@ static void drawSim(Strip &st, const View &v, bool photoQuality = false) {
       if (invp && invp <= v.invA * 2) simple = false;  // near, detailed ground: keep every row
       if (invp > invF && invp <= v.invH && c != HAZE) {
         int fl = ((invp - invF) * FADE_STEPS + fadeSpan / 2) / fadeSpan;
-        for (int k = 0; k < 9; k++)
+        for (int k = 0; k < FADED; k++)
           if (c == FB[k]) { c = FD[fl][k]; break; }
       }
       p[x] = c;

@@ -2443,7 +2443,7 @@ void loop() {
   static uint32_t lastLog = 0, frames = 0;
   frames++;
   if (millis() - lastLog > 1000) {
-    Serial.printf("%s roll=%6.1f pitch=%6.1f fps=%u imu=%uus draw=%uus btn=%d\n", screen == FLIGHT ? "SIM" : screen == HORIZON ? "HZN" : "MENU", r, p, frames, tImu / frames, tDraw / frames, buttonDown);
+    Serial.printf("%s roll=%6.1f pitch=%6.1f fps=%u imu=%uus draw=%uus btn=%d heap=%u\n", screen == FLIGHT ? "SIM" : screen == HORIZON ? "HZN" : "MENU", r, p, frames, tImu / frames, tDraw / frames, buttonDown, (unsigned)ESP.getMinFreeHeap());
     if (screen == FLIGHT) Serial.printf("  view=%lu ground=%lu spr=%lu hud=%lu us/frame\n", profView / frames, profGround / frames, profSpr / frames, profHud / frames);
     if (screen == FLIGHT) {
       Serial.printf("  sections:");
