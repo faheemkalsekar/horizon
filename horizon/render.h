@@ -6098,8 +6098,8 @@ static void simView(const Sim &s0, View &v) {
       skySprite(kind, s.x + PR[0] * 6 - PF[0] * back + PU[0] * up, s.y + PR[1] * 6 - PF[1] * back + PU[1] * up,
                 s.h + PR[2] * 6 - PF[2] * back + PU[2] * up, r, 0);
     };
-    for (int i = 0; i < 4; i++) at(6, 8 + i * 7 + fmodf(s.clockT * 14, 7), 1 + i * 0.8f, 1.2f + i * 0.7f);
-    if (s.emerg == FAIL_FIRE) at(5, 3, 0.5f, 1.8f);
+    for (int i = 0; i < 4; i++) at(6, 8 + i * 7 + fmodf(s.clockT * 14, 7), 2.4f + i * 0.6f, 0.7f + i * 0.3f);
+    if (s.emerg == FAIL_FIRE) at(5, 1, 3, 1.6f);
   }
   if (s.mode == MISSION && s.mission == M_FIRE && !v.deck)
     for (int k = 0; k < 3; k++) {
@@ -7474,8 +7474,9 @@ static void drawSim(Strip &st, const View &v, bool photoQuality = false) {
     textO(st, (W - textW(v.gate, scale)) / 2, H - 22, v.gate, scale, C_YELLOW);
   }
   if (v.hint[0]) {
-    int scale = v.instr || textW(v.hint, 2) > W - 8 ? 1 : 2;
-    textO(st, (W - textW(v.hint, scale)) / 2, v.instr ? 29 : 28, v.hint, scale, C_WHITE);
+    const bool alarm = failureLive(s);
+    int scale = v.instr || alarm || textW(v.hint, 2) > W - 8 ? 1 : 2;
+    textO(st, (W - textW(v.hint, scale)) / 2, v.instr ? 29 : 28, v.hint, scale, alarm ? C_YELLOW : C_WHITE);
   }
   int radioY = v.instr ? 38 : s.talkText[0] ? 50 : 46;
   if (s.talkText[0] && !over) drawRadio(st, s, radioY);

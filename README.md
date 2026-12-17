@@ -21,6 +21,10 @@ On macOS, connect the board with a USB data cable and run `./flash.sh` with Ardu
 arduino-cli compile --fqbn esp32:esp32:esp32c3:CDCOnBoot=cdc horizon
 ```
 
-Hold the board level at startup. Tap BOOT for the aircraft menu, tap to move through options, and hold to select. In flight, tap to cycle cameras and hold to pause. Select the Boeing 787-9 and cycle to Cockpit to fly from the captain's seat with the HUD, flight displays, and aircraft status panel.
+Hold the board level at startup. Tap BOOT for the aircraft menu, tap to move through options, and hold to select. In flight, tap to cycle cameras and hold to pause. Every aircraft has its own flight deck: cycle to Cockpit to fly from the captain's seat.
+
+**Long haul** (mode menu) crosses the sea to another country in 10-15 minutes. Take off, keep the board level and the autopilot climbs, cruises and descends; tilt to take over, and fly the landing yourself.
+
+**Emergencies** (EMERG in the mode menu) happen in freeplay and long haul: engine fire, stuck gear or dead instruments. Hold BOOT to reach the control that deals with it, then hold again to use it.
 
 The `case/` directory contains the printable enclosure and its generator. The `tools/` directory contains the desktop renderer and clock sync script.
