@@ -884,19 +884,36 @@ static uint8_t toolItem, radioItem, radioRunway, deckItem;
 enum DeckItem { DECK_RUNWAY, DECK_TAXI, DECK_WIPERS, DECK_AUTOPILOT, DECK_GO_AROUND,
                 DECK_LANDING_LIGHTS, DECK_PANEL_LIGHTS, DECK_RESUME, DECK_BACK, DECK_COUNT };
 
+// The second deck control depends on the aircraft: a camera, the glider's airbrakes, or the map range.
+static const char *deckExtraName() {
+  return sim.plane == TWINJET ? "TAXI CAMERA" : sim.plane == WIDEBODY ? "TAIL CAMERA" :
+         sim.plane == HELICOPTER ? "BELLY CAMERA" : sim.plane == GLIDER ? "AIRBRAKES" : "MAP RANGE";
+}
+static bool deckHasMapRange() {
+  return sim.plane == TURBOPROP || sim.plane == BUSINESS_JET || sim.plane == CARGO_JET || sim.plane == SEAPLANE;
+}
+static const char *deckExtraValue() {
+  if (deckHasMapRange()) return sim.mapMode == 2 ? "OFF" : sim.mapMode ? "5 KM" : "FULL";
+  if (sim.plane == GLIDER) return sim.airbrakes ? "OPEN" : "CLOSED";
+  return !sim.deckTaxiCam ? "OFF" : sim.plane == HELICOPTER ? "ON" : "AUTO";
+}
+
 static void drawDeckMenu(Strip &s, float hold) {
+  const bool glider = sim.plane == GLIDER;
   menuBackground(s);
-  menuHeader(s, "787 FLIGHT DECK", "", nullptr);
+  char title[34];
+  snprintf(title, sizeof title, "%s", PLANES[sim.plane].name);
+  menuHeader(s, title, "FLIGHT DECK", nullptr);
   char runway[34];
   snprintf(runway, sizeof runway, "%s %s", sim.deckRunway ? AIRPORT_LAYOUTS[(sim.deckRunway - 1) / 2].name : "SELECT RUNWAY",
            sim.deckRunway ? ((sim.deckRunway - 1) & 1 ? "18" : "36") : "");
-  const char *labels[] = {"FLIGHT COMPUTER", "TAXI CAMERA", "WINDSCREEN WIPERS", "AUTOPILOT",
+  const char *labels[] = {"FLIGHT COMPUTER", deckExtraName(), "WINDSCREEN WIPERS", "AUTOPILOT",
                           "GO AROUND", "LANDING LIGHTS", "PANEL LIGHTS", "RESUME FLIGHT", "BACK"};
-  const char *values[] = {runway, sim.deckTaxiCam ? "AUTO" : "OFF", sim.deckWipers ? "ON" : "OFF",
-                         sim.deckAP == DECK_APP ? "APP" : sim.deckAP == (DECK_HDG | DECK_ALT) ? "HDG + ALT" :
-                         sim.deckAP == DECK_HDG ? "HDG" : sim.deckAP == DECK_ALT ? "ALT" : "OFF",
-                         sim.deckGoAround ? "CANCEL" : "EXECUTE",
-                         sim.deckLights ? "ON" : "OFF", sim.deckDim ? "DIM" : "BRIGHT", "", ""};
+  const char *values[] = {runway, deckExtraValue(), glider ? "NOT FITTED" : sim.deckWipers ? "ON" : "OFF",
+                         glider ? "NOT FITTED" : sim.deckAP ? deckModeName(sim) : "OFF",
+                         !deckPowered(sim) ? "NOT AVAILABLE" : sim.deckGoAround ? "CANCEL" : "EXECUTE",
+                         glider ? "NOT FITTED" : sim.deckLights ? "ON" : "OFF",
+                         glider ? "NOT FITTED" : sim.deckDim ? "DIM" : "BRIGHT", "", ""};
   for (int i = 0; i < DECK_COUNT; ++i) {
     int y = 36 + i * 20;
     bool selected = deckItem == i;
@@ -914,7 +931,7 @@ static void drawToolMenu(Strip &s, float hold) {
   menuHeader(s, radio ? "TOWER RADIO" : "FLIGHT TOOLS", "", nullptr);
   const char *tools[] = {sim.hood ? "INSTRUMENT HOOD ON" : "INSTRUMENT HOOD OFF",
                           "SAVE THIS APPROACH", bookmarkReady ? "LOAD SAVED APPROACH" : "NO SAVED APPROACH",
-                          "TOWER RADIO", "787 FLIGHT DECK", "BACK"};
+                          "TOWER RADIO", "FLIGHT DECK", "BACK"};
   char runway[44];
   snprintf(runway, sizeof runway, "%s  RWY %s", AIRPORT_LAYOUTS[radioRunway / 2].name,
            radioRunway & 1 ? "18" : "36");
@@ -1632,7 +1649,8 @@ static void bootAction(bool hold) {
           }
           break;
         case TOOL_DECK:
-          if (sim.plane == TWINJET) { deckItem = DECK_RUNWAY; screen = DECK_MENU; }
+          deckItem = DECK_RUNWAY;
+          screen = DECK_MENU;
           break;
         case TOOL_BACK: screen = PAUSE_MENU; break;
       }
@@ -1645,24 +1663,24 @@ static void bootAction(bool hold) {
           sim.deckGoAround = false;
           if (sim.deckAP == DECK_APP) sim.deckAP = 0;
           break;
-        case DECK_TAXI: sim.deckTaxiCam = !sim.deckTaxiCam; break;
-        case DECK_WIPERS: sim.deckWipers = !sim.deckWipers; break;
+        case DECK_TAXI:
+          if (deckHasMapRange()) {
+            mapMode = (mapMode + 1) % 3;
+            sim.mapMode = mapMode;
+            prefs.putUChar("mapMode", mapMode);
+          } else if (sim.plane == GLIDER) sim.airbrakes = !sim.airbrakes;
+          else sim.deckTaxiCam = !sim.deckTaxiCam;
+          break;
+        case DECK_WIPERS: if (sim.plane != GLIDER) sim.deckWipers = !sim.deckWipers; break;
         case DECK_AUTOPILOT:
-          if (sim.phase == P_AIR && sim.mode != MISSION && !contest.active) {
-            uint8_t next = (sim.deckAP + 1) % (sim.deckRunway && sim.h >= 55 ? 5 : 4);
-            sim.deckAP = next;
-            sim.apOn = false;
-            sim.apStill = 0;
-            sim.apHdg = sim.yaw;
-            sim.apAlt = sim.h;
-          }
+          if (!contest.active) cycleDeckAutopilot(sim);
           break;
         case DECK_GO_AROUND:
           if (sim.deckGoAround) sim.deckGoAround = false;
           else if (!contest.active && startDeckGoAround(sim)) screen = FLIGHT;
           break;
-        case DECK_LANDING_LIGHTS: sim.deckLights = !sim.deckLights; break;
-        case DECK_PANEL_LIGHTS: sim.deckDim = !sim.deckDim; break;
+        case DECK_LANDING_LIGHTS: if (sim.plane != GLIDER) sim.deckLights = !sim.deckLights; break;
+        case DECK_PANEL_LIGHTS: if (sim.plane != GLIDER) sim.deckDim = !sim.deckDim; break;
         case DECK_RESUME: sim.cam = CAM_COCKPIT; screen = FLIGHT; break;
         case DECK_BACK: screen = FLIGHT_TOOLS; break;
       }

@@ -34,30 +34,7 @@ static void draw787FlightDeck(Strip &st, const View &v) {
   line(st, 258, 13, 306, 23, trim);
 
   if (!v.hood && st.y0 < panelY && st.y0 + STRIP > 58) {
-    if (v.rain) {
-      float phase = s.clockT * 0.9f - floorf(s.clockT * 0.9f);
-      float travel = phase < 0.5f ? phase * 2 : (1 - phase) * 2;
-      float sweep = -0.9f + 1.76f * travel;
-      uint32_t seed = (uint32_t)(s.clockT * 2);
-      for (int i = 0; i < 92; ++i) {
-        uint32_t h = hash2(i, seed, 21);
-        int x = 18 + h % 285, y = 15 + (h >> 13) % 118;
-        if (y + 6 < st.y0 || y >= st.y0 + STRIP) continue;
-        int pivot = x < 160 ? 79 : 237;
-        int dx = x - pivot, dy = 138 - y;
-        if (s.deckWipers && dx * dx + dy * dy < 108 * 108 && dy > 0 &&
-            fabsf(atan2f(dx, dy)) < 0.9f && atan2f(dx, dy) < sweep) continue;
-        line(st, x, y, x - 2, y + 5, RGB(150, 189, 208));
-      }
-      if (s.deckWipers) {
-        for (int pivot : {79, 237}) {
-          int x = pivot + sinf(sweep) * 95;
-          int y = 138 - cosf(sweep) * 95;
-          thickLine(st, pivot, 140, x, y, 3, RGB(21, 28, 33));
-          line(st, pivot, 138, x, y - 1, RGB(65, 75, 78));
-        }
-      }
-    }
+    deckRain(st, v, 79, 237, 138, 95);
     constexpr int hudY = 116;
     // Draw a compact HUD without a box around the runway sightline.
     for (int x : {CX - 52, CX + 52}) {
@@ -118,29 +95,7 @@ static void draw787FlightDeck(Strip &st, const View &v) {
   lcd(267, 44);
 
   // Compact PFD with live attitude, speed and altitude windows, and ILS deviations.
-  auto attitude = [&](int left, int top, int width, int height) {
-    const float cb = cosf(s.bank), sb = sinf(s.bank);
-    const float offset = s.pitch * RAD * (width / 32.0f);
-    int mx = left + width / 2, my = top + height / 2;
-    int start = top > st.y0 ? top : st.y0;
-    int end = top + height < st.y0 + STRIP ? top + height : st.y0 + STRIP;
-    int slope = lroundf(sb * 256);
-    int vertical = lroundf(cb * 256);
-    int level = lroundf(offset * 256);
-    for (int y = start; y < end; ++y) {
-      int d = (left - mx) * slope + (y - my) * vertical;
-      uint16_t *row = st.buf + (y - st.y0) * W;
-      for (int x = left; x < left + width; ++x, d += slope)
-        row[x] = d < level ? RGB(41, 121, 194) : RGB(133, 80, 47);
-    }
-    line(st, mx - 9, my, mx - 3, my, C_YELLOW);
-    line(st, mx + 3, my, mx + 9, my, C_YELLOW);
-    if (v.ils) {
-      int x = mx + v.ilsLoc * width / 64, y = my + v.ilsGs * height / 64;
-      line(st, x, top + 2, x, top + height - 3, magenta);
-      line(st, left + 2, y, left + width - 3, y, magenta);
-    }
-  };
+  auto attitude = [&](int left, int top, int width, int height) { deckAttitude(st, v, left, top, width, height); };
   attitude(34, 177, 44, 36);
   centre(22, 184, "IAS", C_WHITE);
   char reading[10];
@@ -153,12 +108,7 @@ static void draw787FlightDeck(Strip &st, const View &v) {
 
   // The inboard display uses the same map and mode as the external camera HUD.
   if (!v.hood) drawMinimap(st, v, 122, 171, 52);
-  if (s.deckGoAround) {
-    int cue = s.deckLeg == 0 ? 99 : 111;
-    line(st, CX - 20, cue, CX - 5, cue, magenta);
-    line(st, CX + 5, cue, CX + 20, cue, magenta);
-    value(CX, 67, s.deckLeg == 0 ? "GO AROUND / CLIMB" : "RETURN TO FINAL", magenta);
-  }
+  deckGoAroundCue(st, s);
 
   centre(228, 175, "STATUS", C_WHITE);
   const char *gear = s.gearWear ? "GEAR DMG" : s.gear > 0.99f ? "GEAR DN" : s.gear < 0.01f ? "GEAR UP" : "GEAR TRANS";
@@ -176,20 +126,7 @@ static void draw787FlightDeck(Strip &st, const View &v) {
   }
 
   if (s.deckTaxiCam && s.phase != P_AIR && st.y0 < 222 && st.y0 + STRIP > 180) {
-    float fx = sinf(s.yaw), fy = cosf(s.yaw);
-    for (int y = 181; y < 219; y += 3) {
-      float ahead = 8 + 185.0f / (y - 176);
-      for (int x = 269; x < 309; x += 3) {
-        float across = (x - 289) * ahead / 34;
-        float wx = s.x + ahead * fx + across * fy, wy = s.y + ahead * fy - across * fx;
-        uint16_t c = pavedAt(s, wx, wy) ? RGB(81, 84, 85) : RGB(49, 81, 49);
-        const auto &field = s.airports[s.ap];
-        float lane = AIRPORT_LAYOUTS[s.ap].taxi;
-        if (fabsf(wx - field.x - lane) < .6f) c = C_YELLOW;
-        else if (fabsf(wx - field.x) < 1 && runwayAt(s, wx, wy)) c = C_WHITE;
-        fillRect(st, x, y, 3, 3, c);
-      }
-    }
+    deckGroundCamera(st, s, 269, 181);
     fillRect(st, 285, 208, 8, 11, RGB(21, 23, 25));
     fillRect(st, 288, 207, 2, 9, RGB(139, 146, 150));
     centre(289, 173, "TAXI", hud);
@@ -197,12 +134,7 @@ static void draw787FlightDeck(Strip &st, const View &v) {
     attitude(273, 177, 32, 36);
     centre(289, 215, "ATT", C_WHITE);
   }
-  if (s.deckDim && st.y0 + STRIP > panelY) {
-    int first = panelY > st.y0 ? panelY - st.y0 : 0;
-    for (int y = first; y < STRIP && st.y0 + y < H; ++y)
-      for (int x = 0; x < W; ++x)
-        st.buf[y * W + x] = mix565(st.buf[y * W + x], RGB(2, 5, 7), 92);
-  }
+  deckDimPanel(st, s, 0, panelY);
   fillRect(st, 0, 228, W, H - 228, bezel);
   // Only the top of the control wheel enters the captain's view.
   thickLine(st, 41, 229, 50, 234, 7, shadow);
@@ -210,19 +142,5 @@ static void draw787FlightDeck(Strip &st, const View &v) {
   thickLine(st, 70, 234, 80, 229, 7, shadow);
   line(st, 43, 227, 52, 231, trim);
   line(st, 69, 231, 78, 227, trim);
-  if (s.deckRunway) {
-    float x, y;
-    int dir;
-    deckThreshold(s, x, y, dir);
-    float distance = hypotf(x - s.x, y - s.y);
-    int eta = (int)(distance / fmaxf(s.v, 10));
-    int descent = (int)fmaxf(0, distance - s.h / 0.0524f + 300);
-    char info[42];
-    if (s.phase == P_AIR && descent < 300 && s.h > 60)
-      snprintf(info, sizeof info, "RW%s %.1fKM %d:%02d DESCEND", dir > 0 ? "36" : "18", distance / 1000, eta / 60, eta % 60);
-    else
-      snprintf(info, sizeof info, "RW%s %.1fKM %d:%02d TOD %.1fKM", dir > 0 ? "36" : "18",
-               distance / 1000, eta / 60, eta % 60, descent / 1000.0f);
-    centre(203, 231, info, hud);
-  } else if (v.gate[0]) centre(CX + 27, 231, v.gate, C_WHITE);
+  deckComputer(st, v, 203, 231, hud);
 }

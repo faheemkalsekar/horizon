@@ -1,0 +1,9 @@
+{
+  "additionalFiles": "../..,../..,../..,../..,../..,../..,../..",
+  "compiler.optimization_flags": "-Os",
+  "customBuildProperties": "",
+  "fqbn": "esp32:esp32:esp32c3:CDCOnBoot=cdc",
+  "hardwareFolders": "/Users/fkalsekar/Library/Arduino15/packages/esp32/hardware/esp32/3.3.11,/Users/fkalsekar/Library/Arduino15/packages/esp32/hardware/esp32/3.3.11",
+  "otherLibrariesFolders": "/Users/fkalsekar/Documents/Arduino/libraries",
+  "sketchLocation": "/Users/fkalsekar/Projects/horizon/.claude/worktrees/cockpits-airport/horizon"
+}

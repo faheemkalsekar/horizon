@@ -689,6 +689,8 @@ struct Sim {
   bool hood;
   uint8_t deckRunway, deckAP;
   bool deckTaxiCam, deckWipers, deckLights, deckDim;
+  bool airbrakes;   // glider: open in flight
+  float deckSpeed;  // helicopter autopilot: speed to hold
   bool deckGoAround, deckRightPattern;
   uint8_t deckLeg;
   float deckClimbAltitude;
@@ -2636,8 +2638,10 @@ static void deckWaypoint(const Sim &s, int leg, float &x, float &y) {
   y += dir * forward[leg];
 }
 
+static inline bool deckPowered(const Sim &s) { return s.plane != HELICOPTER && s.plane != GLIDER; }
+
 static bool startDeckGoAround(Sim &s) {
-  if (s.phase != P_AIR || s.plane != TWINJET || s.mode == MISSION) return false;
+  if (s.phase != P_AIR || !deckPowered(s) || s.mode == MISSION) return false;
   if (!s.deckRunway) {
     int airport = s.ap;
     if (s.landClr >= 0) airport = s.landClr;
@@ -2661,12 +2665,12 @@ static bool startDeckGoAround(Sim &s) {
 }
 
 static void applyDeckControl(Sim &s, float &roll, float &pitch) {
-  if (s.plane != TWINJET) return;
-  if (s.phase != P_AIR) {
+  if (s.phase != P_AIR || s.plane == GLIDER) {
     s.deckAP = 0;
     s.deckGoAround = false;
     return;
   }
+  if (s.plane == HELICOPTER) s.deckGoAround = false;
   if (s.deckGoAround) {
     float x, y;
     deckWaypoint(s, s.deckLeg, x, y);
@@ -2678,7 +2682,7 @@ static void applyDeckControl(Sim &s, float &roll, float &pitch) {
     if (s.deckAP) flashMsg(s, "AUTOPILOT OFF", false);
     s.deckAP = 0;
   }
-  if (!s.deckAP) return;
+  if (!s.deckAP || s.plane == HELICOPTER) return;  // the helicopter holds its modes in its own flight model
   float heading = s.apHdg, pitchTarget = atan2f(s.apAlt - s.h, 600);
   if (s.deckAP & DECK_APP) {
     float x, y;
@@ -2699,6 +2703,18 @@ static void applyDeckControl(Sim &s, float &roll, float &pitch) {
     float correction = (pitchTarget - s.pitch) * RAD * 2;
     pitch = correction + copysignf(3, correction);
   }
+}
+
+// Step the flight deck autopilot to its next mode: HDG, ALT, HDG+ALT and APP, or HDG+SPD and HOVER in the helicopter.
+static void cycleDeckAutopilot(Sim &s) {
+  if (s.phase != P_AIR || s.mode == MISSION || s.plane == GLIDER) return;
+  int modes = s.plane == HELICOPTER ? 3 : s.deckRunway && s.h >= 55 ? 5 : 4;
+  s.deckAP = (s.deckAP + 1) % modes;
+  s.apOn = false;
+  s.apStill = 0;
+  s.apHdg = s.yaw;
+  s.apAlt = s.h;
+  s.deckSpeed = s.v;
 }
 
 static float planeDrag(uint8_t id) {
@@ -2730,7 +2746,7 @@ static void updateWingControls(Sim &s, float dt) {
   bool approach = s.phase == P_AIR && s.h < 180 && s.vs < -0.25f && s.v < PLANES[s.plane].approach * 1.16f;
   float flapTarget = !supported || s.plane == GLIDER ? 0 : s.phase == P_TAKEOFF ? 0.4f :
                      approach || s.phase == P_ROLLOUT ? 1 : 0;
-  float spoilerTarget = supported && s.phase == P_ROLLOUT && !s.onWater && s.v > 10 && s.vs <= 0 ? 1 : 0;
+  float spoilerTarget = supported && s.plane == GLIDER && s.phase == P_AIR ? s.airbrakes : supported && s.phase == P_ROLLOUT && !s.onWater && s.v > 10 && s.vs <= 0 ? 1 : 0;
   s.flaps += fmaxf(-dt, fminf(dt, flapTarget - s.flaps));
   s.spoilers += fmaxf(-dt * 2, fminf(dt * 2, spoilerTarget - s.spoilers));
 }
@@ -3034,13 +3050,20 @@ static void simStep(Sim &s, float inR, float inP, float dt) {
       return;
     }
     float vt = fmaxf(0, fminf(60, -p / 40 * 70));
+    if (s.deckAP == DECK_HDG) {  // hold heading, speed and height
+      vt = s.deckSpeed;
+      p = 0;
+      r = fmaxf(-20, fminf(20, wrapPi(s.apHdg - s.yaw) * 60));
+    } else if (s.deckAP == DECK_ALT) {  // stop and hold the hover without settling
+      vt = r = p = 0;
+    }
     s.v += fmaxf(-4 * dt, fminf(3 * dt, vt - s.v));
     s.yaw = wrapPi(s.yaw + r / 40 * 1.1f * dt);
     s.bank += (r / 40 * 0.45f - s.bank) * fminf(1, 3 * dt);
     s.pitch += ((-(vt - s.v) * 0.012f - s.v * 0.004f) - s.pitch) * fminf(1, 3 * dt);
     if (p > 0 && s.v < 4) s.heliAlt += p / 37 * 6 * dt;  // stopped: tilt back to climb
     s.heliAlt = fminf(s.heliAlt, FLIGHT_CEILING);
-    bool still = s.v < 3 && r == 0 && p == 0;
+    bool still = s.v < 3 && r == 0 && p == 0 && !s.deckAP;
     s.hoverT = still ? s.hoverT + dt : 0;
     if (s.hoverT > 2.5f) s.heliAlt = fmaxf(0, s.heliAlt - 4 * dt);
     if (missionIs(s, M_SLING) && s.extra.stage == 1 && s.heliAlt < 13) s.heliAlt = 13;  // a still hover comes down to land
@@ -3181,7 +3204,7 @@ static void simStep(Sim &s, float inR, float inP, float dt) {
     thrust = thrust < 0 ? 0 : thrust > tmax ? tmax : thrust;
     float drag = DRAG;
     if (s.noEngine) { thrust = 0; drag = DRAG * 0.16f; }  // dead engine: clean glide, ~12:1
-    if (s.plane == GLIDER) { thrust = 0; drag = DRAG * 0.2f; }  // glider: no engine, very clean (~30:1)
+    if (s.plane == GLIDER) { thrust = 0; drag = DRAG * (s.airbrakes ? 0.75f : 0.2f); }  // no engine, very clean (~30:1) until the airbrakes open
     s.v += (thrust - drag * s.v * s.v - g * sinf(s.pitch)) * dt;
     if (s.v < 20) s.v = 20; else if (s.v > 160) s.v = 160;
   } else if (s.phase == P_TAKEOFF) {
@@ -4130,12 +4153,13 @@ static void simView(const Sim &s0, View &v) {
   v.stall = !s0.replay && s.phase == P_AIR && s.plane != HELICOPTER && s.v < plane.rotate - 8 - 6 * s.gear + 3;
   float shake = v.stall ? sinf(s.clockT * 37) * 0.006f : 0, shake2 = v.stall ? sinf(s.clockT * 29 + 1) * 0.006f : 0;
   if (!v.external) {
-    if (s.plane == TWINJET) {
-      // The captain sits forward of the aircraft origin and left of its centreline.
-      ex = s.x + 13.5f * PF[0] - 1.1f * PR[0] + 4.7f * PU[0];
-      ey = s.y + 13.5f * PF[1] - 1.1f * PR[1] + 4.7f * PU[1];
-      ez = fmaxf(s.h + 1.4f, s.h + 13.5f * PF[2] - 1.1f * PR[2] + 4.7f * PU[2]);
-    }
+    // The pilot's eye: metres forward of the aircraft origin, right of its centreline and above the wheels.
+    static constexpr float SEAT[PLANE_COUNT][3] = {{13.5f, -1.1f, 4.7f}, {9.5f, -0.5f, 3.2f}, {20, -1.1f, 6.8f}, {8, -0.5f, 2.4f},
+                                                   {13, -0.7f, 3.9f},    {5, -0.5f, 2.8f},    {2.6f, 0.5f, 2.1f}, {1.2f, 0, 1.4f}};
+    const float *seat = SEAT[s.plane];
+    ex = s.x + seat[0] * PF[0] + seat[1] * PR[0] + seat[2] * PU[0];
+    ey = s.y + seat[0] * PF[1] + seat[1] * PR[1] + seat[2] * PU[1];
+    ez = fmaxf(s.h + 1.4f, s.h + seat[0] * PF[2] + seat[1] * PR[2] + seat[2] * PU[2]);
     attitudeBasis(s.yaw + shake, s.pitch + shake2, s.bank, F, R, U);
   } else if (s.cam == CAM_PHOTO) {  // slow orbit round the aircraft, no HUD
     float sc = fmaxf(plane.length, plane.span) * (s.plane == HELICOPTER ? 0.4f : 1), a = s.clockT * 0.15f;
@@ -6361,135 +6385,9 @@ static inline void drawPTri(Strip &st, const PTri &q) {
   fillTri(st, q.x[0], q.y[0], q.x[1], q.y[1], q.x[2], q.y[2], q.c);
 }
 
-static void drawCockpitTapes(Strip &st, const View &v, bool sideTapes, uint16_t tapeAccent) {
-  const Sim &s = *v.sim;
-  auto centered = [&](int x, int y, const char *label, int scale, uint16_t color) {
-    text(st, x - textW(label, scale) / 2, y, label, scale, color);
-  };
-  constexpr int top = 74, middle = 113, width = 54, height = 78;
-  if (sideTapes && st.y0 < top + height && st.y0 + STRIP > top) {
-    for (int alt = 0; alt <= 1; alt++) {
-      int x = alt ? W - width - 4 : 4;
-      float value = alt ? shownAltitude(s) * (s.units ? 3.281f : 1) : shownSpeed(s) * (s.units ? 1.944f : 3.6f);
-      int interval = alt && s.units ? 100 : alt ? 25 : 10;
-      int mark = (int)(value / interval) * interval;
-      fillRect(st, x, top, width, height, RGB(17, 27, 36));
-      for (int k = -2; k <= 3; k++) {
-        int n = mark + interval * k;
-        int y = middle - (int)((n - value) * 14 / interval);
-        if (n < 0 || y < top + 6 || y > top + height - 5) continue;
-        fillRect(st, alt ? x : x + width - 6, y, 6, 1, C_WHITE);
-        char b[9]; snprintf(b, sizeof b, "%d", n);
-        centered(x + width / 2, y - 3, b, 1, C_WHITE);
-      }
-      fillRect(st, x - 1, middle - 8, width + 2, 17, C_BLACK);
-      centered(x + width / 2, middle - 3, alt ? v.alt : v.spd, 1, tapeAccent);
-      fillRect(st, x + 5, top, width - 10, 1, tapeAccent);
-    }
-  }
-  if (st.y0 < 77 && st.y0 + STRIP > 51) {
-    const int heading = ((int)roundf(shownHeading(s) * RAD) + 360) % 360;
-    fillRect(st, CX - 66, 51, 132, 21, RGB(17, 27, 36));
-    for (int k = -2; k <= 2; k++) {
-      int n = (heading / 10) * 10 + k * 10, x = CX + (n - heading) * 2;
-      fillRect(st, x, 66, 1, 5, C_WHITE);
-      char b[5]; snprintf(b, sizeof b, "%03d", (n + 360) % 360);
-      centered(x, 54, b, 1, C_WHITE);
-    }
-    fillTri(st, CX, 66, CX - 4, 75, CX + 4, 75, C_YELLOW);
-  }
-  if (v.ils) {
-    const uint16_t magenta = RGB(255, 94, 244);
-    fillRect(st, CX - 32, 157, 64, 9, C_BLACK);
-    for (int k = -2; k <= 2; k++) pset(st, CX + 12 * k, 161, C_WHITE);
-    int x = CX + v.ilsLoc;
-    fillTri(st, x, 157, x - 4, 161, x, 165, magenta);
-    fillTri(st, x, 157, x + 4, 161, x, 165, magenta);
-    centered(CX, 170, "RUNWAY ALIGN", 1, magenta);
-  }
-}
-
+#include "deck-systems.h"
 #include "cockpit-787.h"
-
-static void drawAircraftCockpit(Strip &st, const View &v) {
-  const Sim &s = *v.sim;
-  constexpr int left = 35, right = W - 35, cy = 111;
-  constexpr uint16_t cyan = RGB(104,227,247), amber = RGB(255,205,106),
-                     jade = RGB(146,244,177), lilac = RGB(198,172,255);
-  bool glass = s.plane == TWINJET || s.plane == WIDEBODY;
-  uint16_t accent = s.plane == WIDEBODY || s.plane == GLIDER ? jade :
-                    s.plane == TURBOPROP || s.plane == CARGO_JET ? amber :
-                    s.plane == BUSINESS_JET ? lilac : cyan;
-  drawCockpitTapes(st, v, glass, accent);
-  if (st.y0 >= 148 || st.y0 + STRIP <= 73) return;
-
-  auto center = [&](int x, int y, const char *value, uint16_t color) {
-    text(st, x - textW(value, 1) / 2, y, value, 1, color);
-  };
-  auto label = [&](int x, const char *title) {
-    fillRect(st, x - 29, 73, 58, 11, RGB(11,21,29));
-    center(x, 75, title, accent);
-  };
-  auto gauge = [&](int x, const char *title, const char *value, float fraction, bool signedValue = false) {
-    float f = fminf(1, fmaxf(0, fraction));
-    fillCircle(st, x, cy, 25, accent);
-    fillCircle(st, x, cy, 23, RGB(14,22,28));
-    for (int i = 0; i < 9; ++i) {
-      float angle = (i * 33.75f - 135) * DEG;
-      float dx = sinf(angle), dy = -cosf(angle);
-      line(st, x + 18*dx, cy + 18*dy, x + 21*dx, cy + 21*dy, i % 2 ? RGB(139,152,155) : C_WHITE);
-    }
-    float angle = (270 * f - 135) * DEG, dx = sinf(angle), dy = -cosf(angle);
-    thickLine(st, x, cy, x + 16*dx, cy + 16*dy, 2, signedValue && f < 0.5f ? amber : accent);
-    fillCircle(st, x, cy, 2, C_WHITE);
-    fillRect(st, x - 28, 138, 56, 10, RGB(11,21,29));
-    center(x, 139, value, C_WHITE);
-    label(x, title);
-  };
-  auto digital = [&](int x, const char *title, const char *value, const char *detail) {
-    fillRect(st, x - 28, 88, 56, 54, RGB(11,21,29));
-    fillRect(st, x - 28, 88, 56, 1, accent);
-    fillRect(st, x - 28, 141, 56, 1, accent);
-    center(x, 100, value, C_WHITE);
-    center(x, 126, detail, accent);
-    label(x, title);
-  };
-  if (glass) {
-    label(left, s.plane == TWINJET ? "787 PFD" : "A380 PFD");
-    label(right, s.units ? "ALT FT" : "ALT M");
-    return;
-  }
-  char metric[12];
-  float spd = shownSpeed(s) * (s.units ? 1.944f : 3.6f);
-  float alt = shownAltitude(s) * (s.units ? 3.281f : 1);
-  switch (s.plane) {
-    case TURBOPROP:
-    case CARGO_JET:
-      gauge(left, s.plane == TURBOPROP ? "SAAB IAS" : "146 IAS", v.spd, spd / (s.units ? 265 : 490));
-      gauge(right, "ALTIMETER", v.alt, fmodf(fmaxf(0, alt), s.units ? 1000 : 500) / (s.units ? 1000 : 500));
-      break;
-    case BUSINESS_JET:
-      digital(left, "LJ60 SPEED", v.spd, s.units ? "KNOTS" : "KM/H");
-      digital(right, "ALTITUDE", v.alt, s.units ? "FEET" : "METRES");
-      break;
-    case SEAPLANE:
-      gauge(left, "DHC-6 IAS", v.spd, spd / (s.units ? 140 : 260));
-      gauge(right, "FLOAT ALT", v.alt, fmodf(fmaxf(0, alt), 500) / 500);
-      break;
-    case HELICOPTER:
-      digital(left, "AW139 SPD", v.spd, s.v < 3 ? "HOVER" : "FWD");
-      snprintf(metric, sizeof metric, "%+.1f M/S", s.vs);
-      gauge(right, "VERT RATE", metric, 0.5f + s.vs / 14, true);
-      break;
-    case GLIDER: {
-      float lift = thermalLift(s, s.x, s.y);
-      gauge(left, "ASK21 IAS", v.spd, spd / (s.units ? 95 : 175));
-      snprintf(metric, sizeof metric, "%+.1f M/S", lift);
-      gauge(right, "VARIO LIFT", metric, 0.5f + lift / 12, true);
-      break;
-    }
-  }
-}
+#include "cockpits.h"
 
 static void drawExtraReview(Strip &st, const Sim &s) {
   const ExtraFlight &m = s.extra;
@@ -6536,12 +6434,12 @@ static constexpr AirportGround AIRPORT_GROUND[] = {AIRPORT_LAYOUTS[0], AIRPORT_L
                                                   AIRPORT_LAYOUTS[3], AIRPORT_LAYOUTS[4], AIRPORT_LAYOUTS[5]};
 
 static void drawSim(Strip &st, const View &v, bool photoQuality = false) {
-  const bool deck787 = v.sim->plane == TWINJET && v.sim->cam == CAM_COCKPIT &&
-                       !v.replay && !v.sim->spotting &&
-                       v.sim->phase != P_CRASHED && v.sim->phase != P_PARKED;
-  if (!photoQuality && deck787 && st.y0 >= DECK787_PANEL_TOP && !v.arrowRed && v.sim->mode != MISSION) {
+  const bool flightDeck = v.sim->cam == CAM_COCKPIT &&
+                          !v.replay && !v.sim->spotting &&
+                          v.sim->phase != P_CRASHED && v.sim->phase != P_PARKED;
+  if (!photoQuality && flightDeck && st.y0 >= deckPanelTop(v.sim->plane) && !v.arrowRed && v.sim->mode != MISSION) {
     unsigned long start = PROF_T();
-    draw787FlightDeck(st, v);
+    drawFlightDeck(st, v);
     profHud += PROF_T() - start;
     return;
   }
@@ -6764,7 +6662,7 @@ static void drawSim(Strip &st, const View &v, bool photoQuality = false) {
         {RGB(60, 255, 90), RGB(40, 190, 65), RGB(30, 130, 50)},    // on the path
         {RGB(255, 190, 0), RGB(200, 145, 0), RGB(140, 100, 0)},    // near the edge
         {RGB(255, 60, 40), RGB(200, 45, 30), RGB(140, 35, 25)}};   // outside
-    for (int i = v.nchev - 1; !deck787 && !photoQuality && i >= 0; i--) {
+    for (int i = v.nchev - 1; !flightDeck && !photoQuality && i >= 0; i--) {
       const View::Chev &q = v.chev[i];
       float mny = fminf(fminf(q.cy[0], q.cy[1]), fminf(q.cy[2], q.cy[3])), mxy = fmaxf(fmaxf(q.cy[0], q.cy[1]), fmaxf(q.cy[2], q.cy[3]));
       if (mxy + q.sz < st.y0 || mny - q.sz > st.y0 + STRIP) continue;
@@ -6808,7 +6706,7 @@ static void drawSim(Strip &st, const View &v, bool photoQuality = false) {
     fillRect(st, x - 3, sign.y - 4, width + 6, 12, C_YELLOW);
     text(st, x, sign.y - 2, sign.label, 1, C_BLACK);
   }
-  for (int i = 0; !deck787 && !photoQuality && v.sim->cam != CAM_PHOTO && !v.replay && i < v.ntag; i++) {  // callsign above the aircraft
+  for (int i = 0; !flightDeck && !photoQuality && v.sim->cam != CAM_PHOTO && !v.replay && i < v.ntag; i++) {  // callsign above the aircraft
     const View::Tag &t = v.tag[i];
     if (t.y + 14 < st.y0 || t.y - 14 > st.y0 + STRIP) continue;
     const uint16_t TC = t.lead ? C_GREEN : RGB(60, 230, 255);
@@ -6822,7 +6720,7 @@ static void drawSim(Strip &st, const View &v, bool photoQuality = false) {
     fillRect(st, l.x - 1, l.y - 1, l.sz + 1, l.sz + 1, l.c);
   }
 
-  if (v.rain && (!deck787 || photoQuality)) {  // rain streaks, re-scattered every frame
+  if (v.rain && (!flightDeck || photoQuality)) {  // rain streaks, re-scattered every frame
     uint32_t seed = (uint32_t)(v.sim->tod * DAY_LEN * 25);
     const uint16_t RC = mix565(PAL.sky[2], RGB(235, 240, 250), 200);
     int n = v.sim->weather == WX_STORM ? 120 : 70;
@@ -6871,36 +6769,9 @@ static void drawSim(Strip &st, const View &v, bool photoQuality = false) {
     textO(st, CX - textW("VIEW-LIMITING HOOD", 2) / 2, 100, "VIEW-LIMITING HOOD", 2, C_WHITE);
     textO(st, CX - textW("OUTSIDE VIEW BELOW 60 M", 1) / 2, 124, "OUTSIDE VIEW BELOW 60 M", 1, C_WHITE);
   }
-  if (deck787) draw787FlightDeck(st, v);
-  if (!deck787 && v.instr && st.y0 + STRIP > 168) {  // cockpit: attitude indicator + ILS, bottom left
-    const Sim &s0 = *v.sim;
-    const int CXI = 38, CYI = 200, RI = 28;
-    float cb = cosf(s0.bank), sb = sinf(s0.bank), off = s0.pitch * RAD * 1.2f;  // 1.2 px per degree
-    const uint16_t ISKY = RGB(40, 120, 220), IGND = RGB(150, 90, 40);
-    for (int y = CYI - RI; y <= CYI + RI; y++) {
-      if (y < st.y0 || y >= st.y0 + STRIP) continue;
-      int dy = y - CYI, w2 = RI * RI - dy * dy;
-      if (w2 < 0) continue;
-      int w = isqrt32((uint32_t)w2);
-      uint16_t *row = st.buf + (y - st.y0) * W;
-      for (int x = CXI - w; x <= CXI + w; x++) {
-        float dx = x - CXI;
-        // above the (banked, pitched) horizon line = sky
-        float d = dx * sb + dy * cb;
-        row[x] = d < off ? ISKY : IGND;
-      }
-    }
-    line(st, CXI - 12, CYI, CXI - 4, CYI, C_YELLOW);  // aircraft symbol
-    line(st, CXI + 4, CYI, CXI + 12, CYI, C_YELLOW);
-    fillRect(st, CXI - 1, CYI - 1, 3, 3, C_YELLOW);
-    if (v.ils) {  // localizer (vertical bar) + glide slope (horizontal bar), magenta like a real ILS
-      const uint16_t MG = RGB(255, 80, 255);
-      line(st, CXI + v.ilsLoc, CYI - RI + 6, CXI + v.ilsLoc, CYI + RI - 6, MG);
-      line(st, CXI - RI + 6, CYI + v.ilsGs, CXI + RI - 6, CYI + v.ilsGs, MG);
-    }
-  }
+  if (flightDeck) drawFlightDeck(st, v);
   const bool hudOn = !v.sim->spotting && (v.sim->cam != CAM_PHOTO || v.replay);
-  if (!deck787 && hudOn && (v.sim->mode == ROUTE || v.sim->mode == FREEPLAY) && st.y0 < 48 && st.y0 + STRIP > 38) {  // fuel gauge
+  if (!flightDeck && hudOn && (v.sim->mode == ROUTE || v.sim->mode == FREEPLAY) && st.y0 < 48 && st.y0 + STRIP > 38) {  // fuel gauge
     float f = v.sim->fuel;
     bool low = f < 0.15f;
     if (!low || ((int)(v.sim->clockT * 3) & 1)) {
@@ -6909,7 +6780,7 @@ static void drawSim(Strip &st, const View &v, bool photoQuality = false) {
       fillRect(st, W - 37, 42, (int)(30 * f), 3, low ? C_RED : f < 0.35f ? C_YELLOW : C_GREEN);
     }
   }
-  if (!deck787 && hudOn && !v.replay && st.y0 < 67 && st.y0 + STRIP > 54 &&
+  if (!flightDeck && hudOn && !v.replay && st.y0 < 67 && st.y0 + STRIP > 54 &&
       v.sim->phase != P_CRASHED && v.sim->phase != P_PARKED) {
     const Sim &aircraft = *v.sim;
     bool floats = aircraft.plane == SEAPLANE && aircraft.onWater;
@@ -6931,7 +6802,7 @@ static void drawSim(Strip &st, const View &v, bool photoQuality = false) {
     snprintf(b, sizeof b, "AP %03d %dM", ((int)(v.sim->apHdg * RAD) + 360) % 360, (int)v.sim->apAlt);
     textO(st, 6, 62, b, 1, C_GREEN);
   }
-  if (!deck787 && !v.external) {  // reticle
+  if (!flightDeck && !v.external) {  // reticle
     line(st, CX - 24, CY, CX - 8, CY, C_YELLOW);
     line(st, CX + 8, CY, CX + 24, CY, C_YELLOW);
     line(st, CX - 8, CY, CX, CY + 7, C_YELLOW);
@@ -6967,32 +6838,31 @@ static void drawSim(Strip &st, const View &v, bool photoQuality = false) {
     textO(st, W - 62, H - 14, "HOLD SKIP", 1, C_WHITE);
     return;
   }
-  if (!deck787 && s.camT > 0) {
+  if (!flightDeck && s.camT > 0) {
     const char *cn = CAM_NAME[s.cam];
     textO(st, (W - textW(cn, 2)) / 2, H - 44, cn, 2, C_WHITE);
   }
   if (v.external && s.camLocked)
     textO(st, 6, H - 16, "VIEW LOCKED", 1, C_WHITE);
-  if (v.arrow && (!deck787 || v.arrowRed)) {
+  if (v.arrow && (!flightDeck || v.arrowRed)) {
     float bx = CX + v.ax * 96, by = CY + v.ay * 96, nx = -v.ay * 9, ny = v.ax * 9;
     fillTri(st, bx + v.ax * 16, by + v.ay * 16, bx + nx, by + ny, bx - nx, by - ny, v.arrowRed ? C_RED : C_YELLOW);
   }
 
-  if (!deck787 && v.instr) drawAircraftCockpit(st, v);
-  else if (!deck787) {
+  if (!flightDeck) {
     textO(st, 6, 6, v.spd, 2, C_WHITE);
     textO(st, W - 6 - textW(v.alt, 2), 6, v.alt, 2, C_WHITE);
   }
-  if (!deck787 && s.manualPower && manualPowerAvailable(s) && (s.phase == P_AIR || s.phase == P_TAKEOFF || s.phase == P_ROLLOUT)) {
+  if (!flightDeck && s.manualPower && manualPowerAvailable(s) && (s.phase == P_AIR || s.phase == P_TAKEOFF || s.phase == P_ROLLOUT)) {
     char power[22];
     if (s.phase == P_ROLLOUT) snprintf(power, sizeof power, "BRAKE %s", s.brakeNotch == 2 ? "MAX" : s.brakeNotch == 1 ? "MED" : "LOW");
     else snprintf(power, sizeof power, "THRUST %u%%", s.thrustNotch * 25);
     textO(st, 6, 31, power, 1, C_YELLOW);
   }
-  if (!deck787) textO(st, (W - textW(v.vs, 1)) / 2, 8, v.vs, 1, C_WHITE);
+  if (!flightDeck) textO(st, (W - textW(v.vs, 1)) / 2, 8, v.vs, 1, C_WHITE);
   textO(st, (W - textW(v.clock, 1)) / 2, 18, v.clock, 1, PAL.night ? RGB(150, 170, 255) : C_WHITE);
   bool over = s.phase == P_PARKED || s.phase == P_CRASHED;
-  if (!over && !deck787) {
+  if (!over && !flightDeck) {
     int scale = s.mapMode != 2 && textW(v.gate, 2) > 142 ? 1 : 2;
     textO(st, (W - textW(v.gate, scale)) / 2, H - 22, v.gate, scale, C_YELLOW);
   }
@@ -7017,7 +6887,7 @@ static void drawSim(Strip &st, const View &v, bool photoQuality = false) {
       textO(st, CX - textW(call, 1) / 2, 60, call, 1, RGB(140, 255, 190));
     }
   }
-  if (!deck787 && s.navReadout && s.phase == P_AIR && st.y0 + STRIP > 158 && st.y0 < 177) {
+  if (!flightDeck && s.navReadout && s.phase == P_AIR && st.y0 + STRIP > 158 && st.y0 < 177) {
     float x, y, z;
     bool target = true;
     const char *kind = "RWY";
@@ -7061,7 +6931,7 @@ static void drawSim(Strip &st, const View &v, bool photoQuality = false) {
     line(st,x-6,y,x,y+3,C_YELLOW);
     line(st,x,y+3,x+6,y,C_YELLOW);
   }
-  if (!deck787 && !v.hood) drawMinimap(st, v);
+  if (!flightDeck && !v.hood) drawMinimap(st, v);
 
   if (over) {
     bool ok = s.phase == P_PARKED;
