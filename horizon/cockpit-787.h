@@ -118,7 +118,7 @@ static void draw787FlightDeck(Strip &st, const View &v) {
   centre(228, 195, status, C_WHITE);
   snprintf(status, sizeof status, "FUEL %u%%", (unsigned)(fmaxf(0, s.fuel) * 100));
   centre(228, 205, status, s.fuel < 0.15f ? C_YELLOW : C_WHITE);
-  if (s.noEngine || s.emerg == 1) centre(228, 215, "ENG FAIL", C_RED);
+  if (s.noEngine || oneEngine(s)) centre(228, 215, "ENG FAIL", C_RED);
   else if (s.manualPower) {
     if (s.phase == P_ROLLOUT) snprintf(status, sizeof status, "BRAKE %u", s.brakeNotch + 1);
     else snprintf(status, sizeof status, "THR %u%%", s.thrustNotch * 25);

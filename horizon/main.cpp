@@ -802,7 +802,7 @@ static void rewindFlight() {
   sim.clockT = r.clock; sim.airT = r.air; sim.rng = r.rng;
   sim.comfort = r.comfort; sim.handlingPenalty = r.penalty;
   sim.heliAlt = r.heliAlt; sim.glideDist = r.glideDist;
-  sim.ap = r.ap; sim.emerg = r.emerg; sim.landClr = r.clearance;
+  sim.ap = r.ap; sim.emerg = r.emerg; sim.emergT = 0; sim.landClr = r.clearance;
   sim.thrustNotch = r.power; sim.brakeNotch = r.brake;
   sim.noEngine = r.noEngine; sim.gearWear = r.gearWear;
   sim.incident = r.incident; sim.incidentSpeed = r.incidentSpeed;
@@ -882,7 +882,7 @@ static bool bookmarkReady;
 
 enum FlightTool { TOOL_HOOD, TOOL_SAVE, TOOL_LOAD, TOOL_RADIO, TOOL_DECK, TOOL_BACK, TOOL_COUNT };
 static uint8_t toolItem, radioItem, radioRunway, deckItem;
-enum DeckItem { DECK_RUNWAY, DECK_TAXI, DECK_WIPERS, DECK_AUTOPILOT, DECK_GO_AROUND,
+enum DeckItem { DECK_FAILURE, DECK_RUNWAY, DECK_TAXI, DECK_WIPERS, DECK_AUTOPILOT, DECK_GO_AROUND,
                 DECK_LANDING_LIGHTS, DECK_PANEL_LIGHTS, DECK_RESUME, DECK_BACK, DECK_COUNT };
 
 // The second deck control depends on the aircraft: a camera, the glider's airbrakes, or the map range.
@@ -908,20 +908,20 @@ static void drawDeckMenu(Strip &s, float hold) {
   char runway[34];
   snprintf(runway, sizeof runway, "%s %s", sim.deckRunway ? AIRPORT_LAYOUTS[(sim.deckRunway - 1) / 2].name : "SELECT RUNWAY",
            sim.deckRunway ? ((sim.deckRunway - 1) & 1 ? "18" : "36") : "");
-  const char *labels[] = {"FLIGHT COMPUTER", deckExtraName(), "WINDSCREEN WIPERS", "AUTOPILOT",
+  const char *labels[] = {failureControl(sim), "FLIGHT COMPUTER", deckExtraName(), "WINDSCREEN WIPERS", "AUTOPILOT",
                           "GO AROUND", "LANDING LIGHTS", "PANEL LIGHTS", "RESUME FLIGHT", "BACK"};
-  const char *values[] = {runway, deckExtraValue(), glider ? "NOT FITTED" : sim.deckWipers ? "ON" : "OFF",
+  const char *values[] = {failureLive(sim) ? sim.emerg == FAIL_DISPLAY ? "SWITCH ON" : "PULL" : sim.emerg ? "DONE" : "NORMAL", runway, deckExtraValue(), glider ? "NOT FITTED" : sim.deckWipers ? "ON" : "OFF",
                          glider ? "NOT FITTED" : sim.deckAP ? deckModeName(sim) : "OFF",
                          !deckPowered(sim) ? "NOT AVAILABLE" : sim.deckGoAround ? "CANCEL" : "EXECUTE",
                          glider ? "NOT FITTED" : sim.deckLights ? "ON" : "OFF",
                          glider ? "NOT FITTED" : sim.deckDim ? "DIM" : "BRIGHT", "", ""};
   for (int i = 0; i < DECK_COUNT; ++i) {
-    int y = 36 + i * 20;
-    bool selected = deckItem == i;
-    fillRect(s, 12, y, W - 24, 18, selected ? MN_CARD_ON : MN_CARD);
-    outlineRect(s, 12, y, W - 24, 18, 1, selected ? C_YELLOW : MN_EDGE);
-    text(s, 20, y + 6, labels[i], 1, C_WHITE);
-    text(s, W - 20 - textW(values[i], 1), y + 6, values[i], 1, C_YELLOW);
+    int y = 35 + i * 18;
+    bool selected = deckItem == i, alarm = i == DECK_FAILURE && failureLive(sim);
+    fillRect(s, 12, y, W - 24, 16, alarm ? RGB(120, 20, 16) : selected ? MN_CARD_ON : MN_CARD);
+    outlineRect(s, 12, y, W - 24, 16, 1, selected ? C_YELLOW : MN_EDGE);
+    text(s, 20, y + 5, labels[i], 1, C_WHITE);
+    text(s, W - 20 - textW(values[i], 1), y + 5, values[i], 1, C_YELLOW);
   }
   menuFooter(s, hold, "SELECT");
 }
@@ -1553,6 +1553,9 @@ static void bootAction(bool hold) {
       } else if (sim.replay) {
         if (hold) sim.replayT = sim.replayLen;
         else sim.replayCam = (sim.replayCam + 1) % REPLAY_CAM_COUNT;
+      } else if (hold && failureLive(sim) && sim.phase == P_AIR) {  // straight to the control that deals with it
+        deckItem = DECK_FAILURE;
+        screen = DECK_MENU;
       } else if (hold) {
         pauseItem = PAUSE_RESUME;
         screen = PAUSE_MENU;
@@ -1662,6 +1665,7 @@ static void bootAction(bool hold) {
     case DECK_MENU:
       if (!hold) { deckItem = (deckItem + 1) % DECK_COUNT; break; }
       switch (deckItem) {
+        case DECK_FAILURE: if (failureHandle(sim)) screen = FLIGHT; break;
         case DECK_RUNWAY:
           sim.deckRunway = (sim.deckRunway + 1) % (airportCount(sim) * 2 + 1);
           sim.deckGoAround = false;
@@ -1990,6 +1994,13 @@ void loop() {
       case 'm': contest.active = false; screen = screen == HORIZON ? PLANE_MENU : HORIZON; break;
       case 'c': bootAction(false); break;
       case 'e': bootAction(true); break;
+      case 'f': {  // test: next failure
+        static uint8_t kind = FAIL_FIRE;
+        sim.emerg = FAIL_NONE;
+        failureStart(sim, kind);
+        kind = kind == FAIL_DISPLAY ? FAIL_FIRE : kind + 1;
+        break;
+      }
       case 'L': {
         unsigned owned = 0;
         for (int i = 0; i < LIVERY_COUNT; ++i) {

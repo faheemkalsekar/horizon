@@ -137,6 +137,7 @@ static void radioWord(const Sim &s, char code, char *out, size_t size) {
     case 'N': snprintf(out, size, "%d", wxLayer(s.weather) ? 1004 + (int)(s.seed % 6) : 1014 + (int)(s.seed % 9)); break;
     case 'S': snprintf(out, size, "%s", HAUL_LANDS[haulLocation(s, s.talkAirport)].departure); break;
     case 'A': snprintf(out, size, "%s", HAUL_LANDS[haulLocation(s, arriving ? destAirport(s) : s.talkAirport)].arrival); break;
+    case 'V': airport(s.divert); break;
     case 'E': snprintf(out, size, "%d", (int)fmaxf(1, lroundf(haulToGo(s) / (PLANES[s.plane].cruise * 1.6f) / 60))); break;
     default: out[0] = 0;
   }
@@ -293,6 +294,8 @@ static void haulSteer(const Sim &s, float &bank, float &pitch) {
   float heading = wrapPi((dir > 0 ? 0 : (float)M_PI) + atan2f((tx - s.x) * dir, fmaxf(900, fminf(9000, toGo * 0.3f))));
   bank = fmaxf(-0.4f, fminf(0.4f, wrapPi(heading - s.yaw) * 1.5f));
   pitch = fmaxf(-0.27f, fminf(HAUL_CLIMB, -slope + atan2f(height - s.h, 600)));
+  if (s.emerg || s.noEngine)  // short of power: never climb faster than the speed allows
+    pitch = fminf(pitch, fmaxf(-0.15f, (s.v - PLANES[s.plane].approach * 1.08f) * 0.02f));
 }
 
 // Calls and clearances along the way, for every flight that uses the radio.

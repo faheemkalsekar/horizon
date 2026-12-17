@@ -763,7 +763,8 @@ struct Sim {
   float atcT;       // seconds left to show it
   int8_t landClr;   // airport you're cleared to land at (-1 none)
   uint8_t weather;  // WX_*
-  uint8_t emerg;    // freeplay emergency: 0 none, 1 engine failure (reduced power), 2 gear fault
+  uint8_t emerg;    // what has failed, see Failure
+  float emergT;     // seconds since it did
   int8_t divert;    // nearest airport when the emergency started
   float emergAt, airT;  // airborne time when it happens / airborne time so far
   float formSum;    // FORMATION: summed gap while in formation
@@ -974,6 +975,7 @@ static void atcSay(Sim &s, const char *fmt, ...) {
 static inline const char *rwyName(float yaw) { return fabsf(wrapPi(yaw)) < 1.6f ? "36" : "18"; }
 static inline int aiCallsign(int i) { return 100 + (i * 137 + 41) % 900; }
 #include "long-haul.h"
+#include "failures.h"
 
 // Is airport ap's runway in use by anyone other than AI `self` (-1: ask for the player)?
 // Taking off, lined up, rolling out, about to land (final within 3 km) or the player cleared to land.
@@ -1271,6 +1273,8 @@ static void clearLeg(Sim &s) {
 static void startReturn(Sim &s) {
   s.score0 = s.score;
   s.leg = 1;
+  s.emerg = FAIL_NONE;
+  s.emergAt = 0;
   clearLeg(s);
   if (s.longHaul) {
     s.gate = NG;
@@ -2868,7 +2872,7 @@ static void applyDeckControl(Sim &s, float &roll, float &pitch) {
 
 // Step the flight deck autopilot to its next mode: HDG, ALT, HDG+ALT and APP, or HDG+SPD and HOVER in the helicopter.
 static void cycleDeckAutopilot(Sim &s) {
-  if (s.phase != P_AIR || s.mode == MISSION || s.plane == GLIDER) return;
+  if (s.phase != P_AIR || s.mode == MISSION || s.plane == GLIDER || displaysDead(s)) return;
   int modes = s.plane == HELICOPTER ? 3 : s.deckRunway && s.h >= 55 ? 5 : 4;
   s.deckAP = (s.deckAP + 1) % modes;
   s.apOn = false;
@@ -3042,7 +3046,7 @@ static void simStep(Sim &s, float inR, float inP, float dt) {
       } else if (s.mode == FREEPLAY) {
         clearLeg(s);
         s.emerg = 0;
-        s.emergAt = -1;
+        s.emergAt = 0;
         s.recN = 0;
         s.gate = NG;
         if (s.phase == P_CRASHED) { s.fuel = 1; s.noEngine = false; }
@@ -3192,7 +3196,7 @@ static void simStep(Sim &s, float inR, float inP, float dt) {
   const float DRAG = planeDrag(s.plane);
   // hands-off autopilot: hold the board level for 4 s in cruise and it flies itself (heading + altitude);
   // tilt it again to take over
-  if ((s.apEnabled || s.longHaul) && !s.deckAP && !s.deckGoAround && s.phase == P_AIR && !isExtraMission(s)) {
+  if ((s.apEnabled || s.longHaul) && !displaysDead(s) && !s.deckAP && !s.deckGoAround && s.phase == P_AIR && !isExtraMission(s)) {
     bool level = fabsf(inR) < 4 && fabsf(inP) < 4;
     if (s.apOn && (fabsf(inR) > 8 || fabsf(inP) > 8)) { s.apOn = false; s.apStill = 0; flashMsg(s, "AP OFF", false); }
     s.apStill = level ? s.apStill + dt : 0;
@@ -3256,7 +3260,8 @@ static void simStep(Sim &s, float inR, float inP, float dt) {
     s.hoverT = still ? s.hoverT + dt : 0;
     if (s.hoverT > 2.5f) s.heliAlt = fmaxf(0, s.heliAlt - 4 * dt);
     if (missionIs(s, M_SLING) && s.extra.stage == 1 && s.heliAlt < 13) s.heliAlt = 13;  // a still hover comes down to land
-    s.vs = fmaxf(-5, fminf(6, (s.heliAlt - s.h) * 0.8f));
+    if (s.noEngine) s.heliAlt = fmaxf(0, fminf(s.heliAlt, s.h) - 4);  // autorotation: straight down, steerable
+    s.vs = fmaxf(-5, fminf(oneEngine(s) ? 1.5f : 6, (s.heliAlt - s.h) * 0.8f));
     s.h += s.vs * dt;
     s.x += s.v * sinf(s.yaw) * dt + s.wind * dt;
     s.y += s.v * cosf(s.yaw) * dt;
@@ -3264,6 +3269,7 @@ static void simStep(Sim &s, float inR, float inP, float dt) {
     s.cntAir += dt;
     if (s.mode == MISSION) s.mtime += dt;  // the helicopter skips the aeroplane code that does this
     if (s.mode == ROUTE || s.mode == FREEPLAY) s.fuel = fmaxf(0, s.fuel - dt / (14 * 60));
+    failureStep(s, dt);
     float terr = terrainHeight(s, s.x, s.y);
     if (extraHeli(s, dt, terr)) return;
     float clearance = s.h - terr;
@@ -3387,7 +3393,10 @@ static void simStep(Sim &s, float inR, float inP, float dt) {
     if (missionIs(s, M_FLOCK)) vt = s.extra.setting ? 71 : 46;
     float thrust = DRAG * vt * vt + 1.5f * (vt - s.v);
     float tmax = s.lead >= 0 ? 14 : 9;  // a little extra power to catch up
-    if (s.emerg == 1) { tmax = 4.5f; vt = fminf(vt, plane.approach); }  // one engine: just enough to stay up
+    if (oneEngine(s)) {  // just enough to stay up; a little more on a long crossing
+      tmax = s.longHaul ? 7 : 4.5f;
+      vt = fminf(vt, s.longHaul && vt > plane.approach ? plane.cruise * 0.9f : plane.approach);
+    }
     if (s.manualPower && manualPowerAvailable(s)) thrust = tmax * (s.thrustNotch * 0.25f);
     if (s.deckGoAround && s.deckLeg == 0 && s.h < s.deckClimbAltitude)
       thrust = fminf(tmax, DRAG * plane.cruise * plane.cruise + 1.5f * (plane.cruise - s.v));
@@ -3573,7 +3582,7 @@ static void simStep(Sim &s, float inR, float inP, float dt) {
       s.comfort = 100;
       s.handlingPenalty = 0;
       s.airT = 0;
-      if (s.mode == FREEPLAY && s.emergOn && !s.emerg) s.emergAt = frand(s.rng) < 0.45f ? 40 + frand(s.rng) * 100 : -1;
+      if (!s.emerg) s.emergAt = 0;
     }
     else if (s.v > 5 && !runwayAt(s, s.x, s.y) && !(s.onWater && lakeAt(s, s.x, s.y) >= 0)) {
       flashMsg(s, "OFF RUNWAY", false);
@@ -3692,6 +3701,8 @@ static void simStep(Sim &s, float inR, float inP, float dt) {
     float target = s.gear;
     if (s.h > 60 && s.vs > 1) target = 0;
     if (s.h < 150 && s.vs < -0.5f) target = 1;
+    if (s.emerg == FAIL_GEAR) target = 0;
+    if (s.emerg == FAIL_GEAR_FREE) target = 1;  // dropped by hand, can't come back up
     s.gear += fmaxf(-dt / 3, fminf(dt / 3, target - s.gear));
     if (s.h < 40 && s.gear < 1 && s.vs < -0.5f && s.flashT <= 0) flashMsg(s, "GEAR UP!", false);
   }
@@ -3773,17 +3784,7 @@ static void simStep(Sim &s, float inR, float inP, float dt) {
       ghostRec[ghostRecN++] = ghostPack(s.x, s.y, s.h, s.yaw, s.pitch, s.bank);
     }
   }
-  // freeplay emergencies
-  if (s.mode == FREEPLAY && s.emergAt > 0 && !s.emerg && s.airT >= s.emergAt) {
-    s.emerg = frand(s.rng) < 0.5f ? 1 : 2;
-    float bd = 1e9f;
-    for (int ap = 0; ap < airportCount(s); ap++) {
-      float d = hypotf(s.airports[ap].x - s.x, s.airports[ap].y + RWY_LEN / 2 - s.y);
-      if (d < bd) { bd = d; s.divert = ap; }
-    }
-    flashMsg(s, s.emerg == 1 ? "ENGINE FAILURE" : "GEAR FAULT", false);
-    atcSay(s, "MAYDAY RECEIVED - DIVERT %c, %.1fKM", 'A' + s.divert, bd / 1000);
-  }
+  failureStep(s, dt);
   // FORMATION mission: 60 s within 150 m of the target jet
   if (s.mode == MISSION && s.mission == M_FORMATION) {
     const Sim::Ai &a = s.ai[s.target];
@@ -3905,7 +3906,7 @@ static void simStep(Sim &s, float inR, float inP, float dt) {
       endFlight(s, P_CRASHED);
       return;
     }
-    if ((s.emerg == 2 || s.gearWear) && (s.vs < -1.8f || fabsf(s.bank) > 10 * DEG)) {  // gear fault: it only holds a soft landing
+    if ((s.emerg == FAIL_WEAK_GEAR || s.gearWear) && (s.vs < -1.8f || fabsf(s.bank) > 10 * DEG)) {  // gear fault: it only holds a soft landing
       flashMsg(s, "GEAR COLLAPSED", false);
       endFlight(s, P_CRASHED);
       return;
@@ -3923,7 +3924,7 @@ static void simStep(Sim &s, float inR, float inP, float dt) {
       if (s.weather == WX_STORM) s.achNew |= 1u << A_STORM;
       if (s.vs > -0.6f) s.achNew |= 1u << A_GREASER;
       if (s.vs < -2.5f) s.comfort -= 25;
-      if (s.emerg) { atcSay(s, "TOWER: NICE WORK, EMERGENCY CLOSED"); s.emerg = 0; s.emergAt = -1; }
+      if (s.emerg) { atcSay(s, "TOWER: NICE WORK, EMERGENCY CLOSED"); s.emerg = 0; }
       if (rw >= 100) {  // grass strip
         s.onStrip = rw - 99;
         s.ap = 0;
@@ -6092,6 +6093,14 @@ static void simView(const Sim &s0, View &v) {
       const auto &point = s.extra.smoke[i];
       if (point.pen) skySprite(1,point.x,point.y,point.z,13,0);
     }
+  if (v.external && (s.emerg == FAIL_FIRE || (s.noEngine && s.emerg == FAIL_ENGINE))) {  // burning or smoking engine
+    auto at = [&](uint8_t kind, float back, float up, float r) {
+      skySprite(kind, s.x + PR[0] * 6 - PF[0] * back + PU[0] * up, s.y + PR[1] * 6 - PF[1] * back + PU[1] * up,
+                s.h + PR[2] * 6 - PF[2] * back + PU[2] * up, r, 0);
+    };
+    for (int i = 0; i < 4; i++) at(6, 8 + i * 7 + fmodf(s.clockT * 14, 7), 1 + i * 0.8f, 1.2f + i * 0.7f);
+    if (s.emerg == FAIL_FIRE) at(5, 3, 0.5f, 1.8f);
+  }
   if (s.mode == MISSION && s.mission == M_FIRE && !v.deck)
     for (int k = 0; k < 3; k++) {
       if (!(s.fireMask >> k & 1) || hypotf(s.fireX[k] - ex, s.fireY[k] - ey) > 9000) continue;
@@ -6378,6 +6387,11 @@ static void simView(const Sim &s0, View &v) {
     snprintf(v.alt, sizeof v.alt, "%dm", (int)shownAltitude(s));
     snprintf(v.vs, sizeof v.vs, "VS %+.1f", s.vs);
   }
+  if (displaysDead(s)) {
+    snprintf(v.spd, sizeof v.spd, "---");
+    snprintf(v.alt, sizeof v.alt, "---");
+    snprintf(v.vs, sizeof v.vs, "VS ---");
+  }
   bool ground = s.phase == P_ROLLOUT || s.phase == P_TAXI || s.phase == P_PARKING;
   if (s.phase == P_PUSHBACK) snprintf(v.gate, sizeof v.gate, "TO RUNWAY");
   else if (ground) snprintf(v.gate, sizeof v.gate, "TO GATE");
@@ -6493,8 +6507,10 @@ static void simView(const Sim &s0, View &v) {
     snprintf(v.hint, sizeof v.hint, "LAND ON RUNWAY");
   if (s.phase == P_AIR && s.mode == MISSION && s.mission == M_FORMATION) {
     snprintf(v.hint, sizeof v.hint, "FORMATION %d/60S", (int)s.passDist);
+  } else if (s.phase == P_AIR && failureLive(s)) {
+    snprintf(v.hint, sizeof v.hint, "HOLD: %s", failureControl(s));
   } else if (s.phase == P_AIR && s.emerg && s.mode == FREEPLAY) {
-    snprintf(v.hint, sizeof v.hint, "%s", s.emerg == 1 ? "ENGINE FAILURE" : "GEAR - LAND SOFT");
+    snprintf(v.hint, sizeof v.hint, "%s", s.noEngine ? "NO ENGINES - GLIDE" : oneEngine(s) ? "ONE ENGINE - LAND" : "LAND NOW");
   } else if (s.phase == P_AIR && s.lead >= 0 && (!v.hint[0] || s.mode == FREEPLAY)) {
     if (s.leadDist < 250) snprintf(v.hint, sizeof v.hint, "FORMATION");
     else snprintf(v.hint, sizeof v.hint, "JOINING %.1fKM", s.leadDist / 1000);
@@ -6507,7 +6523,7 @@ static void simView(const Sim &s0, View &v) {
       s.phase != P_CRASHED)
     snprintf(v.hint, sizeof v.hint, "%s", lessonText(s));
   if (s.plane == HELICOPTER && s.phase == P_TAKEOFF) snprintf(v.hint, sizeof v.hint, "TILT BACK TO LIFT OFF");
-  if (s.plane == GLIDER && s.phase == P_AIR && s.mode != MISSION)
+  if (s.plane == GLIDER && s.phase == P_AIR && s.mode != MISSION && !failureLive(s))
     snprintf(v.hint, sizeof v.hint, "LIFT %+.1f  %.1fKM", thermalLift(s, s.x, s.y), s.glideDist / 1000);
   if (s.phase != P_PARKED && s.phase != P_CRASHED) extraHint(s, v.hint, sizeof v.hint);
   if (s.phase == P_PARKED) {
@@ -7015,6 +7031,40 @@ static void drawSim(Strip &st, const View &v, bool photoQuality = false) {
     const int step = photoQuality ? 1 : 2;
     const int32_t sx = step * v.R[0], sy = step * v.R[1], sz = step * v.R[2];
     uint16_t last = 0;
+    // A row of pixels lies along one straight line on the ground: leave out everything that line can't touch.
+    uint8_t rowFields[MAX_AIRPORTS];
+    int rowFieldCount = 0;
+    bool rowBay = v.bayOn, rowSea = v.sea;
+    const bool flatRow = sz == 0 && rz < 0;  // wings level: the whole row is equally far away
+    uint32_t rowFar = flatRow ? ((uint32_t)v.hq << 12) / (uint32_t)-rz : 0;
+    {
+      const int32_t endZ = rz + (W / step) * sz;
+      int32_t x0 = INT32_MIN, x1 = INT32_MAX, y0 = INT32_MIN, y1 = INT32_MAX;
+      if (rz < 0 && endZ < 0) {
+        const uint32_t farA = ((uint32_t)v.hq << 12) / (uint32_t)-rz, farB = ((uint32_t)v.hq << 12) / (uint32_t)-endZ;
+        if (farA <= (uint32_t)v.invH && farB <= (uint32_t)v.invH) {
+          const int32_t ax = v.px + (int32_t)((int64_t(rx) * farA) >> 12), ay = v.py + (int32_t)((int64_t(ry) * farA) >> 12);
+          const int32_t bx = v.px + (int32_t)((int64_t(rx + (W / step) * sx) * farB) >> 12);
+          const int32_t by = v.py + (int32_t)((int64_t(ry + (W / step) * sy) * farB) >> 12);
+          constexpr int32_t SLACK = 8 * 64;  // rounding
+          x0 = (ax < bx ? ax : bx) - SLACK; x1 = (ax < bx ? bx : ax) + SLACK;
+          y0 = (ay < by ? ay : by) - SLACK; y1 = (ay < by ? by : ay) + SLACK;
+        }
+      }
+      const bool bounded = x0 != INT32_MIN;
+      const int32_t margin = 180 * 64;
+      for (int ap = 0; ap < v.nfields; ap++) {
+        const auto &field = v.fields[ap];
+        if (bounded && (x1 < field.x + R2C - RW - margin || x0 > field.x + AIRPORT_GROUND.east + margin ||
+                        y1 < field.y - margin || y0 > field.y + RL + margin)) continue;
+        rowFields[rowFieldCount++] = ap;
+      }
+      if (bounded) {
+        const int32_t bayR = (int32_t)(BAY_R * 64);
+        rowBay = rowBay && x1 > v.bayXq - bayR && x0 < v.bayXq + bayR && y1 > v.bayYq - bayR && y0 < v.bayYq + bayR;
+        rowSea = rowSea && y1 > v.coastSouth - SHORE && y0 < v.coastNorth + SHORE;
+      }
+    }
     for (int x = 0; x < W; x += step, rx += sx, ry += sy, rz += sz) {
       uint16_t c;
       int32_t invp = 0;  // ground distance measure of this pixel (0 = sky)
@@ -7023,7 +7073,7 @@ static void drawSim(Strip &st, const View &v, bool photoQuality = false) {
         c = SKY[b > 79 ? 79 : b];
       } else {
         // unsigned: from cruising height this passes 2^31
-        const uint32_t far = ((uint32_t)v.hq << 12) / (uint32_t)-rz;
+        const uint32_t far = flatRow ? rowFar : ((uint32_t)v.hq << 12) / (uint32_t)-rz;
         int32_t inv = far > (uint32_t)v.invH ? v.invH + 1 : (int32_t)far;
         invp = inv;
         if (inv > v.invH) c = HAZE;
@@ -7040,8 +7090,8 @@ static void drawSim(Strip &st, const View &v, bool photoQuality = false) {
           int32_t lx = 0, ly = 0;
           const AirportGround *ground = nullptr;
           bool cityAirport = false;
-          for (int ap = 0; ap < v.nfields; ap++) {
-            const auto &field = v.fields[ap];
+          for (int k = 0; k < rowFieldCount; k++) {
+            const auto &field = v.fields[rowFields[k]];
             const AirportGround &layout = AIRPORT_GROUND;
             ly = gy - field.y;
             lx = gx - field.x;
@@ -7126,8 +7176,8 @@ static void drawSim(Strip &st, const View &v, bool photoQuality = false) {
             uint32_t h = (uint32_t)((gx >> 8) * 31) ^ (uint32_t)((gy >> 7) * 17);
             bool car = !historic && inv < v.invA && ((gx >> 8) % 3) && ((gy >> 7) & 1) && (h & 3);
             c = historic ? G1 : !car ? ROAD : dim565(h & 4 ? RGB(206, 148, 82) : RGB(214, 214, 210), PAL.light);
-          } else if (v.sea && atSea(gx, gy, inv, c)) {
-          } else if (v.bayOn && abs(gx - v.bayXq) < (int32_t)(BAY_R * 64) && abs(gy - v.bayYq) < (int32_t)(BAY_R * 0.8f * 64)) {
+          } else if (rowSea && atSea(gx, gy, inv, c)) {
+          } else if (rowBay && abs(gx - v.bayXq) < (int32_t)(BAY_R * 64) && abs(gy - v.bayYq) < (int32_t)(BAY_R * 0.8f * 64)) {
             // the bay: an oval of water, with the island in the middle
             int64_t dx = (gx - v.bayXq) >> 6, dy = (gy - v.bayYq) >> 6;
             const int64_t A2 = (int64_t)(BAY_R * BAY_R), B2 = (int64_t)(BAY_R * 0.8f * BAY_R * 0.8f);

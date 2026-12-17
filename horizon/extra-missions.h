@@ -189,7 +189,7 @@ static bool extraStart(Sim &s) {
       s.cam = CAM_COCKPIT;
       extraApproach(s,5200);
       m.fault = (uint8_t)(s.rng % 2);
-      s.emerg = m.fault ? 2 : 1;
+      s.emerg = m.fault ? FAIL_WEAK_GEAR : FAIL_ENGINE;
       atcSay(s, m.fault ? "GEAR HYDRAULIC WARNING" : "LEFT ENGINE THRUST LOW");
       break;
     default: return false;
@@ -602,6 +602,6 @@ static bool extraHint(const Sim &s, char *out, size_t n) {
 static bool frozenInstrument(const Sim &s, int gauge) {
   return missionIs(s, M_GAUGE) && s.extra.stage && s.extra.fault == gauge;
 }
-static float shownSpeed(const Sim &s) { return frozenInstrument(s, 0) ? s.extra.lastAirspeed : s.longHaul ? s.v * airspeedGain(s.h) : s.v; }
-static float shownAltitude(const Sim &s) { return frozenInstrument(s, 1) ? s.extra.lastAltitude : s.h; }
+static float shownSpeed(const Sim &s) { return displaysDead(s) ? 0 : frozenInstrument(s, 0) ? s.extra.lastAirspeed : s.longHaul ? s.v * airspeedGain(s.h) : s.v; }
+static float shownAltitude(const Sim &s) { return displaysDead(s) ? 0 : frozenInstrument(s, 1) ? s.extra.lastAltitude : s.h; }
 static float shownHeading(const Sim &s) { return frozenInstrument(s, 2) ? s.extra.lastHeading : s.yaw; }

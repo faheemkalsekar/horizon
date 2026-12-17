@@ -10,7 +10,7 @@ static const char *deckModeName(const Sim &s) {
 }
 // Power the engines are giving right now, 0..1: the notch you set, or what the autothrottle needs.
 static float deckEnginePower(const Sim &s, int engine = 0) {
-  if (s.noEngine || s.fuel <= 0 || s.plane == GLIDER || (s.emerg == 1 && engine == 1)) return 0;
+  if (s.noEngine || s.fuel <= 0 || s.plane == GLIDER || (oneEngine(s) && engine == 1)) return 0;
   if (s.phase == P_ROLLOUT || s.phase == P_PUSHBACK) return 0.2f;
   if (s.phase == P_TAXI || s.phase == P_PARKING) return 0.22f + s.v * 0.01f;
   if (s.plane == HELICOPTER) return s.phase == P_AIR ? fminf(1, fmaxf(0.2f, 0.58f + s.vs * 0.05f + s.v * 0.003f)) : 0.25f;
@@ -51,6 +51,12 @@ static void deckRain(Strip &st, const View &v, int pivotA, int pivotB, int base,
 // Attitude display with ILS deviations.
 static void deckAttitude(Strip &st, const View &v, int left, int top, int width, int height) {
   const Sim &s = *v.sim;
+  if (displaysDead(s)) {  // dark screen, red cross
+    fillRect(st, left, top, width, height, RGB(6, 9, 12));
+    line(st, left, top, left + width - 1, top + height - 1, C_RED);
+    line(st, left + width - 1, top, left, top + height - 1, C_RED);
+    return;
+  }
   constexpr uint16_t magenta = RGB(255, 92, 218);
   const float cb = cosf(s.bank), sb = sinf(s.bank);
   const float offset = s.pitch * RAD * (width / 32.0f);

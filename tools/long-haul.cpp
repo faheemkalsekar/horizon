@@ -1,5 +1,5 @@
 // Flies a whole long haul trip, out and back, hands off except for takeoff and landing.
-//   clang++ -std=c++17 -O2 -o /tmp/long-haul tools/long-haul.cpp && /tmp/long-haul [aircraft 0-5] [seed] [quiet]
+//   clang++ -std=c++17 -O2 -o /tmp/long-haul tools/long-haul.cpp && /tmp/long-haul [aircraft 0-5] [seed] [quiet] [failure 3-5]
 // Checks the flight time, the order of the radio calls, the scenery change over the sea and that it parks at both ends.
 // Writes lh_*.bmp pictures along the way.
 #include "../horizon/render.h"
@@ -29,6 +29,7 @@ int main(int argc, char **argv) {
   simReset(s);
   printf("%s: %s to %s, %.0f km at %.0f m\n", PLANES[plane].name, HAUL_LANDS[s.homeLand].city, HAUL_LANDS[s.awayLand].city,
          s.airports[1].y / 1000, s.haulCruise);
+  const int failure = argc > 4 ? atoi(argv[4]) : 0;  // happens five minutes after takeoff, handled ten seconds later
   int failures = 0;
   for (int leg = 0; leg < 2; leg++) {
     float t = 0, top = 0, airborne = 0;
@@ -69,6 +70,8 @@ int main(int argc, char **argv) {
         if (way < 3 && hypotf(wx[way] - s.x, wy[way] - s.y) < 10) way++;
       }
       before = s.phase;
+      if (failure && !leg && s.phase == P_AIR && airborne > 300 && airborne < 300.03f) failureStart(s, failure);
+      if (s.emergT > 10) failureHandle(s);
       uint8_t side = s.landSide;
       simStep(s, roll, pitch, 0.02f);
       if (s.phase == P_AIR) { airborne += 0.02f; top = fmaxf(top, s.h); }
@@ -94,7 +97,7 @@ int main(int argc, char **argv) {
         s.cam = cam;
       }
     }
-    const bool ok = s.phase == P_PARKED && s.ap == (leg ? 0 : 1) && t > 600 && t < 900 && calls >= 35 && s.landSide == s.ap &&
+    const bool ok = s.phase == P_PARKED && s.ap == (leg ? 0 : 1) && t > 600 && t < (failure ? 1200 : 900) && calls >= 35 && s.landSide == s.ap &&
                     top > s.haulCruise - 150 && s.fuel > 0;
     printf("%s leg %d: %s, gate to gate %d:%02d, airborne %d:%02d, top %.0f m, %d calls\n", ok ? "OK  " : "FAIL", leg,
            s.phase == P_PARKED ? "parked" : s.flash ? s.flash : "not parked", (int)t / 60, (int)t % 60, (int)airborne / 60,

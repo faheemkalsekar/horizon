@@ -105,6 +105,7 @@ struct DeckKit {
   void horizon(int x, int y, int r) const {
     if (!seen(y - r - 2, y + r + 3)) return;
     fillCircle(st, x, y, r + 2, RGB(88, 91, 92));
+    if (displaysDead(s)) { face(x, y, r); line(st, x - r / 2, y - r / 2, x + r / 2, y + r / 2, C_RED); return; }
     const int32_t sb = lroundf(sinf(s.bank) * 256), cb = lroundf(cosf(s.bank) * 256);
     const int32_t level = lroundf(s.pitch * RAD * 256 * r / 25);
     for (int row = y - r; row <= y + r; ++row) {
@@ -197,7 +198,7 @@ struct DeckKit {
     centre(x, y + 10, b, C_WHITE);
     snprintf(b, sizeof b, "FUEL %u%%", (unsigned)(fmaxf(0, s.fuel) * 100));
     centre(x, y + 20, b, s.fuel < 0.15f ? C_YELLOW : C_WHITE);
-    if (s.noEngine || s.emerg == 1) { centre(x, y + 30, "ENG FAIL", C_RED); return; }
+    if (s.noEngine || oneEngine(s)) { centre(x, y + 30, "ENG FAIL", C_RED); return; }
     if (s.phase == P_ROLLOUT && s.manualPower && manualPowerAvailable(s)) snprintf(b, sizeof b, "BRAKE %u", s.brakeNotch + 1);
     else snprintf(b, sizeof b, "PWR %u%%", (unsigned)(deckEnginePower(s) * 100));
     centre(x, y + 30, b, ink);
@@ -208,7 +209,7 @@ struct DeckKit {
       fillRect(st, x + (i == 2 ? 5 : i * 10), y + (i == 2 ? 0 : 6), 7, 4, C_BLACK);
       fillRect(st, x + 1 + (i == 2 ? 5 : i * 10), y + 1 + (i == 2 ? 0 : 6), 5, 2, gearColor());
     }
-    bool alarm = v.stall || s.noEngine || s.emerg == 1 || s.gearWear || (s.fuel < 0.15f && s.plane != GLIDER);
+    bool alarm = v.stall || s.noEngine || s.emerg || s.gearWear || (s.fuel < 0.15f && s.plane != GLIDER);
     fillRect(st, x + 22, y, 12, 10, C_BLACK);
     fillRect(st, x + 23, y + 1, 10, 8, alarm ? ((int)(s.clockT * 4) & 1 ? C_RED : RGB(120, 20, 16)) : RGB(48, 25, 24));
   }
@@ -303,9 +304,9 @@ static void drawA380Deck(const DeckKit &k) {
   k.screen(169, 171, 74, 53, dark);
   k.engines(179, 183, 7, 4, 18, C_GREEN);
   if (k.seen(192, 224)) {
-    const char *thrust = s.noEngine ? "ENG FAIL" : s.emerg == 1 ? "ENG 2 FAIL" : s.phase == P_TAKEOFF ? "TOGA" : "THR";
+    const char *thrust = s.noEngine ? "ENG FAIL" : oneEngine(s) ? "ENG 2 FAIL" : s.phase == P_TAKEOFF ? "TOGA" : "THR";
     snprintf(b, sizeof b, "%s %d%%", thrust, (int)(deckEnginePower(s) * 100));
-    k.centre(206, 195, s.noEngine || s.emerg == 1 ? thrust : b, s.noEngine || s.emerg == 1 ? C_RED : k.ink);
+    k.centre(206, 195, s.noEngine || oneEngine(s) ? thrust : b, s.noEngine || oneEngine(s) ? C_RED : k.ink);
     snprintf(b, sizeof b, "FOB %d%%", (int)(fmaxf(0, s.fuel) * 100));
     k.centre(206, 205, b, s.fuel < 0.15f ? C_YELLOW : C_WHITE);
     snprintf(b, sizeof b, "FLAP %d%%", (int)(s.flaps * 100));
@@ -623,7 +624,7 @@ static int deckPanelTop(uint8_t plane) {
 
 static void drawFlightDeck(Strip &st, const View &v) {
   const Sim &s = *v.sim;
-  if (s.plane == TWINJET) { draw787FlightDeck(st, v); return; }
+  if (s.plane == TWINJET) { draw787FlightDeck(st, v); drawFailureLight(st, s); return; }
   constexpr uint16_t inks[PLANE_COUNT] = {0, RGB(255, 205, 106), RGB(112, 236, 160), RGB(198, 172, 255), RGB(255, 205, 106),
                                           RGB(140, 226, 236), RGB(112, 255, 151), RGB(160, 240, 180)};
   DeckKit k{st, v, s, inks[s.plane]};
@@ -644,5 +645,6 @@ static void drawFlightDeck(Strip &st, const View &v) {
     default: drawAsk21Deck(k); break;
   }
   deckGoAroundCue(st, s);
+  drawFailureLight(st, s);
   if (s.plane != GLIDER) deckDimPanel(st, s, s.plane == HELICOPTER ? 62 : 0, s.plane == HELICOPTER ? 167 : deckPanelTop(s.plane));
 }

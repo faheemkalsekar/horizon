@@ -25,9 +25,36 @@ static void fly(float seconds, float roll = 0, float pitch = 0) {
   for (int i = 0; i < seconds * 50 && sim.phase == P_AIR; ++i) simStep(sim, roll, pitch, 0.02f);
 }
 
+// Failures: ignored they end badly, handled they don't.
+static void checkFailures(int plane) {
+  for (uint8_t kind = FAIL_FIRE; kind <= FAIL_DISPLAY; ++kind) {
+    if (!failurePossible(sim, kind)) continue;
+    for (int handled = 0; handled < 2; ++handled) {
+      airborne(plane, -6000, plane == HELICOPTER ? 400 : 600);
+      if (plane != HELICOPTER && plane != GLIDER) { cycleDeckAutopilot(sim); cycleDeckAutopilot(sim); }
+      failureStart(sim, kind);
+      expect(sim.emerg == kind && failureLive(sim), failureControl(sim));
+      if (handled) expect(failureHandle(sim) && !failureLive(sim), "  control deals with it");
+      if (kind == FAIL_FIRE) {
+        fly(FIRE_SPREADS + 5);
+        expect(sim.noEngine == !handled, handled ? "  engine power kept" : "  ignored: engines lost");
+      } else if (kind == FAIL_GEAR) {
+        sim.h = 100; sim.pitch = -0.03f;
+        for (int i = 0; i < 250; ++i) { sim.h = 100; simStep(sim, 0, -8, 0.02f); }
+        expect((sim.gear > 0.95f) == handled, handled ? "  gear down" : "  ignored: gear stays up");
+      } else {
+        cycleDeckAutopilot(sim);
+        expect(handled == (shownAltitude(sim) > 0) && (handled || !sim.deckAP), handled ? "  readings back" : "  ignored: no readings, no autopilot");
+      }
+    }
+  }
+}
+
 int main() {
   for (int plane = 0; plane < PLANE_COUNT; ++plane) {
     printf("%s\n", PLANES[plane].name);
+    sim.plane = plane;
+    checkFailures(plane);
     if (plane == GLIDER) {
       float sink[2];
       for (int open = 0; open < 2; ++open) {
