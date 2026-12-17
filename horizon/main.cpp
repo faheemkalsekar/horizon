@@ -235,6 +235,7 @@ static int8_t pendingMission = -1;  // mission picked before the setup screen (-
 static Screen screen = HORIZON;
 static uint8_t planeChoice = 0;
 static FlightMode modeChoice = ROUTE;
+static bool haulChoice;  // ROUTE flown as a long haul
 static Menu menu;
 struct CustomRoute {
   uint8_t from = 0, to = 1, plane = TURBOPROP, weather = WX_CLEAR;
@@ -1085,6 +1086,9 @@ static void startFlight(uint8_t mission = 0, bool quick = false, bool loadApproa
   sim.cam = CAM_CHASE;
   sim.camOrbit = 0;
   sim.mode = modeChoice;
+  sim.longHaul = haulChoice && modeChoice == ROUTE && !quick;
+  if (sim.longHaul && (sim.plane == HELICOPTER || sim.plane == GLIDER)) sim.plane = TWINJET;  // needs range
+  sim.homeLand = menu.location;
   sim.mission = mission;
   sim.lvl = 0;  // landing practice starts at the first approach
   sim.skipPushback = menu.skipPushback;
@@ -1160,7 +1164,7 @@ static void startFlight(uint8_t mission = 0, bool quick = false, bool loadApproa
     sim.location = LOC_CLASSIC;
     if (mission != M_GAUGE && mission != M_CHECKLIST) sim.rng = 0x953E0u + mission;
   }
-  if (sim.mode == FREEPLAY) sim.rng = esp_random();
+  if (sim.mode == FREEPLAY || sim.longHaul) sim.rng = esp_random();
   const Parking &stand = parking[sim.plane][sim.location];
   bool parked = !spotSetup && sim.mode == FREEPLAY && stand.valid && stand.airport < MAX_AIRPORTS;
   ResumeData rs;
@@ -1205,7 +1209,7 @@ static void startFlight(uint8_t mission = 0, bool quick = false, bool loadApproa
   } else if (quick && quickFlight.airport < airportCount(sim)) {
     startPushback(sim, quickFlight.airport, 0);
   }
-  if (!spotSetup && !contest.active) {
+  if (!spotSetup && !contest.active && !sim.longHaul) {
     QuickFlight next = {sim.plane, sim.livery, (uint8_t)sim.location, sim.ap, sim.seed};
     if (!quickReady || next.plane != quickFlight.plane || next.paint != quickFlight.paint ||
         next.location != quickFlight.location || next.airport != quickFlight.airport || next.seed != quickFlight.seed) {
@@ -1393,7 +1397,7 @@ static void bootAction(bool hold) {
       if (hold) {
         screen = MODE_MENU;
         menu.item = spotSetup ? ITEM_SPOT : contestSetup ? ITEM_CONTEST : modeChoice == FREEPLAY ? ITEM_FREEPLAY : modeChoice == MISSION ? ITEM_MISSION
-                  : modeChoice == LANDING ? ITEM_LANDING : ITEM_ROUTE;
+                  : modeChoice == LANDING ? ITEM_LANDING : haulChoice ? ITEM_HAUL : ITEM_ROUTE;
       } else {
         planeChoice = (planeChoice + 1) % PLANE_COUNT;
         menu.livery = aircraftLiveries[planeChoice];
@@ -1440,7 +1444,8 @@ static void bootAction(bool hold) {
         static const FlightMode MODES[] = {ROUTE, FREEPLAY, MISSION, LANDING};
         contestSetup = false;
         spotSetup = false;
-        modeChoice = MODES[menu.item];
+        haulChoice = menu.item == ITEM_HAUL;
+        modeChoice = haulChoice ? ROUTE : MODES[menu.item];
         pendingMission = -1;
         menu.sitem = SET_START;
         screen = SETUP_MENU;
@@ -2137,7 +2142,7 @@ void loop() {
       sim.brakeWear = wear.brakes;
       prefs.putBytes("fleetWear", fleetWear, sizeof fleetWear);
     }
-    if (before == P_PARKING && sim.phase == P_PARKED && (sim.mode == FREEPLAY || sim.mode == ROUTE)) {
+    if (before == P_PARKING && sim.phase == P_PARKED && !sim.longHaul && (sim.mode == FREEPLAY || sim.mode == ROUTE)) {
       parking[sim.plane][sim.location] = {sim.seed, sim.x, sim.y, sim.yaw, sim.ap, 1};
       prefs.putBytes("parking", parking, sizeof parking);
       clearResume();

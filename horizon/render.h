@@ -865,6 +865,19 @@ struct Sim {
   bool apEnabled, apOn;  // opt-in hands-off heading and altitude hold
   float apStill, apHdg, apAlt;  // seconds the board has been held level / held heading / altitude
   bool holdMsg;     // "hold short" already said for this taxi
+  // radio conversation: queued scripts, the line on screen and how far the flight's calls have got
+  const char *talkQueue[6];
+  int talkCount;
+  float talkLeft;
+  bool talkPilot, talkNorth;  // who is speaking / runway 36 in use, else 18
+  uint8_t talk, talkAirport;
+  char talkText[150];
+  // long haul: two countries with a sea between them
+  bool longHaul;
+  Location homeLand, awayLand;
+  uint8_t landSide;                // country whose scenery is loaded
+  float haulCruise, haulCleared;   // cruising level and the level you're cleared to, metres
+  float haulTime;
 };
 static void placeAir(Sim &s, float x, float y, float h, float yaw, float v);
 static float terrainHeight(const Sim &s, float x, float y);
@@ -881,6 +894,10 @@ static void refreshWeatherCells(Sim &s) {
     s.weatherCells[0] = {x * 0.38f + 950, y * 0.47f, 2250, storm ? 1.0f : 0.67f};
     s.weatherCells[1] = {-2300, y * 0.31f + 2500, 1700, storm ? 0.78f : 0.5f};
     s.weatherCells[2] = {x * 0.8f - 900, y * 0.82f, 1800, storm ? 0.9f : 0.58f};
+    if (s.longHaul) {  // one over each coast, one at sea
+      s.weatherCells[1] = {950, 5200, 2250, storm ? 0.78f : 0.5f};
+      s.weatherCells[2] = {x - 900, y - 4800, 2100, storm ? 0.9f : 0.58f};
+    }
     if (s.mode == MISSION && s.mission == M_COMFORT)
       s.weatherCells[0] = {-80,-3100,1500,1};
     if (s.mode == MISSION && s.mission == M_FRONT) {
@@ -956,11 +973,13 @@ static void atcSay(Sim &s, const char *fmt, ...) {
 }
 static inline const char *rwyName(float yaw) { return fabsf(wrapPi(yaw)) < 1.6f ? "36" : "18"; }
 static inline int aiCallsign(int i) { return 100 + (i * 137 + 41) % 900; }
+#include "long-haul.h"
 
 // Is airport ap's runway in use by anyone other than AI `self` (-1: ask for the player)?
 // Taking off, lined up, rolling out, about to land (final within 3 km) or the player cleared to land.
 static bool runwayBusy(const Sim &s, int ap, int self) {
   float ox = s.airports[ap].x, oy = s.airports[ap].y;
+  if (self >= 0 && s.phase == P_PUSHBACK && s.ap == ap && s.talk >= TALK_LINE_UP && radioTalks(s)) return true;  // you're lined up
   for (int i = 0; i < s.nai; i++) {
     if (i == self) continue;
     const Sim::Ai &a = s.ai[i];
@@ -1120,7 +1139,7 @@ static bool finishesOnRunway(const Sim &s) {
          missionIs(s, M_CHECKLIST);
 }
 
-static inline void legDest(const Sim &s, float &tx, float &ty, int &dir) {
+static void legDest(const Sim &s, float &tx, float &ty, int &dir) {
   dir = 1;
   if (s.mode == ROUTE) {
     if (s.leg == 0) { tx = s.airports[1].x; ty = s.airports[1].y; }
@@ -1156,7 +1175,7 @@ static inline void legDest(const Sim &s, float &tx, float &ty, int &dir) {
   }
 }
 // The airport this flight is heading for, or -1 (freeplay: anywhere).
-static inline int destAirport(const Sim &s) {
+static int destAirport(const Sim &s) {
   if (s.mode == ROUTE) return s.leg ? 0 : 1;
   if (missionIs(s, M_BUSH)) return -1;
   if (missionIs(s, M_CUSTOM)) return s.customTo;
@@ -1190,14 +1209,24 @@ static void startPushback(Sim &s, int ap, float tyaw) {
   s.wpx[1] = ox;                     s.wpy[1] = oy + runwayLink;
   s.tyaw = tyaw;
   s.holdMsg = false;
-  atcSay(s, "GROUND: PUSHBACK APPROVED");
+  s.talkAirport = ap;
+  s.talkNorth = fabsf(wrapPi(tyaw)) < 1.6f;
+  const bool talks = radioTalks(s);
+  if (talks) {
+    radioClear(s);
+    s.talk = TALK_GATE;
+    s.haulCleared = 1524;
+    s.haulTime = 0;
+    if (s.longHaul && !s.skipPushback) radioSay(s, CALL_DELIVERY);
+    if (!s.skipPushback) radioSay(s, CALL_PUSH);
+  } else atcSay(s, "GROUND: PUSHBACK APPROVED");
   if (s.plane == GLIDER) {  // released from a tow 500 m past the runway, 600 m up
     placeAir(s, ox, oy + RWY_LEN + 500, 600, 0, 30);
     s.gear = 1;
     atcSay(s, "TOW RELEASED AT 600 M");
     return;
   }
-  if (s.plane == SEAPLANE && s.nlakes > 0) {  // seaplanes start afloat on a big lake near the airport
+  if (s.plane == SEAPLANE && s.nlakes > 0 && !s.longHaul) {  // seaplanes start afloat on a big lake near the airport
     int best = 0;
     float bestScore = 1e18f;
     for (int k = 0; k < s.nlakes; k++) {
@@ -1212,11 +1241,16 @@ static void startPushback(Sim &s, int ap, float tyaw) {
     s.v = s.h = s.vs = s.pitch = s.bank = 0;
     s.onWater = best + 1;
     s.phase = P_TAKEOFF;
+    radioClear(s);
+    s.talk = TALK_TAKEOFF;
     atcSay(s, "CLEARED FOR TAKEOFF ON THE WATER");
     return;
   }
   if (s.skipPushback || s.plane == HELICOPTER) {  // helicopters just lift off
-    atcSay(s, "TOWER: RWY %s CLEARED FOR TAKEOFF", rwyName(tyaw));  // straight onto the runway, full length ahead
+    if (talks) {
+      s.talk = TALK_TAKEOFF;
+      radioSay(s, CALL_TAKEOFF);
+    } else atcSay(s, "TOWER: RWY %s CLEARED FOR TAKEOFF", rwyName(tyaw));  // straight onto the runway, full length ahead
     s.x = ox;
     s.y = oy + (fabsf(wrapPi(tyaw)) < 1.6f ? 30 : RWY_LEN - 30);
     s.yaw = tyaw;
@@ -1238,7 +1272,10 @@ static void startReturn(Sim &s) {
   s.score0 = s.score;
   s.leg = 1;
   clearLeg(s);
-  makeRoute(s, s.airports[1].x, s.airports[1].y, 0, RWY_LEN, -1);
+  if (s.longHaul) {
+    s.gate = NG;
+    if (s.landSide != 1) haulWorld(s, 1);
+  } else makeRoute(s, s.airports[1].x, s.airports[1].y, 0, RWY_LEN, -1);
   startPushback(s, 1, (float)M_PI);
 }
 
@@ -2191,14 +2228,22 @@ static float terrainHeight(const Sim &s, float x, float y) {
 }
 static void worldInit(Sim &s) {
   float x0 = 0, x1 = 0, y0 = 0, y1 = RWY_LEN;
-  for (int ap = 0; ap < airportCount(s); ap++) {
+  if (s.longHaul) {  // just the country round one airport
+    const Airport &a = s.airports[s.landSide];
+    x0 = x1 = a.x; y0 = a.y; y1 = a.y + RWY_LEN;
+  } else for (int ap = 0; ap < airportCount(s); ap++) {
     x0 = fminf(x0, s.airports[ap].x); x1 = fmaxf(x1, s.airports[ap].x);
     y0 = fminf(y0, s.airports[ap].y); y1 = fmaxf(y1, s.airports[ap].y + RWY_LEN);
   }
+  const float homeX = s.longHaul ? x0 : 0, homeY = s.longHaul ? y0 : 0;
+  // is (x, y) and everything within r of it dry land?
+  auto inland = [&](float x, float y, float r) {
+    return !s.longHaul || (s.landSide ? y - r > s.airports[1].y - COAST + 900 : y + r < COAST - 900);
+  };
   const Landscape &land = LOCATIONS[s.location];
   s.npeaks = 0;
   auto peak = [&](float x, float y) {
-    if (land.peakHeight == 0 || s.npeaks >= 24) return;
+    if (land.peakHeight == 0 || s.npeaks >= 24 || !inland(x, y, 4000 * land.peakRadius)) return;
     Sim::Peak &p = s.peaks[s.npeaks++];
     p.x = x + (frand(s.rng) - 0.5f) * 1600;
     p.y = y + (frand(s.rng) - 0.5f) * 1600;
@@ -2221,8 +2266,10 @@ static void worldInit(Sim &s) {
         {coast ? -3650.0f : -2950.0f, 1900, coast ? 2350.0f : 1650.0f},
         {coast ? -4050.0f : 3650.0f, coast ? -850.0f : 5500.0f, coast ? 2600.0f : 1800.0f},
     };
-    for (const Sim::Lake &lake : nearHome)
-      if (clearOfAirports(lake.x, lake.y, lake.r + 1000)) s.lakes[s.nlakes++] = lake;
+    for (const Sim::Lake &lake : nearHome) {
+      const Sim::Lake placed = {homeX + lake.x, homeY + lake.y, lake.r};
+      if (clearOfAirports(placed.x, placed.y, placed.r + 1000) && inland(placed.x, placed.y, placed.r)) s.lakes[s.nlakes++] = placed;
+    }
   }
   for (int tries = 0; tries < (s.location == LOC_CLASSIC ? 40 : 80) && s.nlakes < lakeCount; tries++) {
     float lx = x0 - 3000 + frand(s.rng) * (x1 - x0 + 6000), ly = y0 - 3000 + frand(s.rng) * (y1 - y0 + 6000);
@@ -2231,17 +2278,19 @@ static void worldInit(Sim &s) {
       ly = y0 - 1800 + frand(s.rng) * (y1 - y0 + 3600);
     }
     float buffer = s.location == LOC_CLASSIC ? 2600 : fmaxf(2600, land.lakeMin + land.lakeRange + 1100);
-    if (clearOfAirports(lx, ly, buffer)) s.lakes[s.nlakes++] = {lx, ly, land.lakeMin + frand(s.rng) * land.lakeRange};
+    if (!clearOfAirports(lx, ly, buffer)) continue;
+    const float radius = land.lakeMin + frand(s.rng) * land.lakeRange;
+    if (inland(lx, ly, radius)) s.lakes[s.nlakes++] = {lx, ly, radius};
   }
   // the bay for the aircraft carrier, well south of home
   s.bayX = (x0 + x1) / 2;
-  s.bayY = y0 - 8500;
+  s.bayY = s.longHaul && s.landSide ? y1 + 8500 : y0 - 8500;
   s.lakes[s.nlakes++] = {s.bayX, s.bayY, BAY_R};
   // grass airstrips out in the countryside
   s.nstrips = 0;
   for (int tries = 0; tries < 60 && s.nstrips < 3; tries++) {
     float gx = x0 - 4000 + frand(s.rng) * (x1 - x0 + 8000), gy = y0 - 2000 + frand(s.rng) * (y1 - y0 + 4000);
-    bool ok = terrainHeight(s, gx, gy) <= 0 && terrainHeight(s, gx, gy + 600) <= 0;
+    bool ok = inland(gx, gy, 700) && terrainHeight(s, gx, gy) <= 0 && terrainHeight(s, gx, gy + 600) <= 0;
     for (int ap = 0; ap < airportCount(s) && ok; ap++)
       if (fabsf(gx - s.airports[ap].x) < 2500 && gy > s.airports[ap].y - 2500 && gy < s.airports[ap].y + RWY_LEN + 2500) ok = false;
     for (int k = 0; k < s.nlakes && ok; k++)
@@ -2250,6 +2299,7 @@ static void worldInit(Sim &s) {
   }
   // a river winding west to east between the airports
   float ry = (y0 + y1) / 2 + (frand(s.rng) - 0.5f) * 2000;
+  if (s.longHaul) ry = s.landSide ? y1 + 3600 : y0 - 3600;
   for (int k = 0; k < 14; k++) {
     s.riverX[k] = x0 - 8000 + (x1 - x0 + 16000) * k / 13;
     s.riverY[k] = ry + sinf(k * 0.9f + frand(s.rng)) * 900;
@@ -2359,7 +2409,7 @@ static void aiStep(Sim &s, float dt) {
         if (fabsf(err) <= st) {
           a.yaw = want;
           if (a.state == AI_LINEUP && s.atcT <= 0 && hypotf(a.x - s.x, a.y - s.y) < 6000)
-            atcSay(s, "TOWER: AIR %d RWY 36 CLEARED TAKEOFF", aiCallsign(i));
+            if (!s.talkText[0] && !s.talkCount) atcSay(s, "TOWER: AIR %d RWY 36 CLEARED TAKEOFF", aiCallsign(i));
           a.state = a.state == AI_PIVOT ? AI_TAXI_OUT : AI_TAKEOFF;
         }
         else a.yaw = wrapPi(a.yaw + (err > 0 ? st : -st));
@@ -2369,7 +2419,7 @@ static void aiStep(Sim &s, float dt) {
         // hold short of the runway while it's in use
         if (a.wi == a.nw - 1 && fabsf(a.x - ox) <= RWY_HW + 25 && runwayBusy(s, a.ap, i)) {
           if (a.v > 0 && s.mode == FREEPLAY && hypotf(a.x - s.x, a.y - s.y) < 6000)
-            atcSay(s, "TOWER: AIR %d HOLD SHORT", aiCallsign(i));
+            if (!s.talkText[0] && !s.talkCount) atcSay(s, "TOWER: AIR %d HOLD SHORT", aiCallsign(i));
           a.v = 0;
           break;
         }
@@ -2390,6 +2440,14 @@ static void aiStep(Sim &s, float dt) {
         break;
       case AI_CRUISE: {  // to a fix 6 km south of the destination runway, then down the 3 deg glide path
         float fx = dx, fy = dy - 6000, dist = hypotf(fx - a.x, fy - a.y);
+        // long haul traffic: once out of sight on the way out, it reappears inbound at the other end
+        if (s.longHaul && dist > 20000 && hypotf(a.x - s.airports[a.ap].x, a.y - s.airports[a.ap].y) > 9000 &&
+            hypotf(a.x - s.x, a.y - s.y) > 5000 && hypotf(fx - s.x, fy - 8000 - s.y) > 5000) {
+          a.x = fx + (i & 1 ? 1500 : -1500);
+          a.y = fy - 8000;
+          a.yaw = 0;
+          break;
+        }
         float err = wrapPi(atan2f(fx - a.x, fy - a.y) - a.yaw);
         float rate = fmaxf(-0.12f, fminf(0.12f, err));
         a.yaw = wrapPi(a.yaw + rate * dt);
@@ -2401,7 +2459,7 @@ static void aiStep(Sim &s, float dt) {
         a.pitch = atan2f(vs, a.v);
         if (dist < 400) {
           a.state = AI_FINAL;
-          if (s.atcT <= 0 && hypotf(a.x - s.x, a.y - s.y) < 6000) atcSay(s, "TOWER: AIR %d CLEARED TO LAND", aiCallsign(i));
+          if (!s.talkText[0] && !s.talkCount && s.atcT <= 0 && hypotf(a.x - s.x, a.y - s.y) < 6000) atcSay(s, "TOWER: AIR %d CLEARED TO LAND", aiCallsign(i));
         }
         fly = true;
         break;
@@ -2417,7 +2475,7 @@ static void aiStep(Sim &s, float dt) {
         if (dy + 300 - a.y < 900 && a.h > 15 && runwayBusy(s, a.dap, i)) {
           a.state = AI_CRUISE;
           a.alt = 250;
-          if (hypotf(a.x - s.x, a.y - s.y) < 6000) atcSay(s, "TOWER: AIR %d GO AROUND", aiCallsign(i));
+          if (!s.talkText[0] && !s.talkCount && hypotf(a.x - s.x, a.y - s.y) < 6000) atcSay(s, "TOWER: AIR %d GO AROUND", aiCallsign(i));
           break;
         }
         a.h += fmaxf(-6, fminf(6, (target - a.h) * 0.5f)) * dt;
@@ -2544,7 +2602,8 @@ static void simReset(Sim &s, bool fromGate = true) {
   uint32_t day = s.day;
   float tod = s.tod ? s.tod : 0.3f;  // first flight starts in the morning
   FlightMode mode = s.mode;
-  Location location = s.location;
+  const bool longHaul = s.longHaul;
+  Location location = longHaul ? s.homeLand : s.location;
   uint8_t approach = s.approach, customFrom = s.customFrom, customTo = s.customTo;
   bool approachCoach = s.approachCoach, navReadout = s.navReadout;
   uint8_t mapMode = s.mapMode;
@@ -2589,6 +2648,7 @@ static void simReset(Sim &s, bool fromGate = true) {
   s.tod = tod;
   s.rng = rng;
   s.seed = rng;
+  s.longHaul = longHaul && mode == ROUTE;
 
   // destination ~10 km away
   s.airports[1] = {(frand(s.rng) - 0.5f) * 6000, 9000 + frand(s.rng) * 3000};
@@ -2604,17 +2664,24 @@ static void simReset(Sim &s, bool fromGate = true) {
     s.airports[2] = {-5500 - frand(s.rng) * 3000, 2400 + frand(s.rng) * 4600};
     s.airports[3] = {5500 + frand(s.rng) * 3000, 2400 + frand(s.rng) * 4600};
     s.gate = NG;
+  } else if (s.longHaul) {
+    s.homeLand = location;
+    s.awayLand = (Location)((location + 1 + rng / 13 % (LOC_COUNT - 1)) % LOC_COUNT);
+    s.haulCruise = haulLevel(plane);
+    s.airports[1] = {(frand(s.rng) - 0.5f) * 5000, haulDistance(plane)};
+    s.gate = NG;
   } else {
     makeRoute(s, 0, RWY_LEN, s.airports[1].x, s.airports[1].y, 1);
   }
-  worldInit(s);
+  if (s.longHaul) haulWorld(s, 0);
+  else worldInit(s);
   if (fullMap(s)) s.airports[ISLAND_AP] = {s.bayX - 100, s.bayY - RWY_LEN / 2};  // the island field
   // Keep seeded traffic, weather and missions aligned with saves from before storm cells were removed.
   for (int i = 0; i < 6; i++) frand(s.rng);
   aiInit(s);
   // roads from the home airport's terminal to the others
   s.nroads = 0;
-  for (int ap = 1; ap < airportCount(s) && ap <= 3; ap++)
+  for (int ap = 1; !s.longHaul && ap < airportCount(s) && ap <= 3; ap++)
     if (makeRoad(s, s.roads[s.nroads], 0, ap)) s.nroads++;
   s.jobTo = -1;
   if (s.mode == FREEPLAY && s.jobsOn) newJob(s, 0);
@@ -2654,7 +2721,7 @@ static void simReset(Sim &s, bool fromGate = true) {
     includeRunway(s.airports[ap].x, s.airports[ap].y, RWY_LEN);
   for (int strip = 0; strip < s.nstrips; ++strip)
     includeRunway(s.strips[strip].x, s.strips[strip].y, STRIP_LEN);
-  if (s.mode == ROUTE || (s.mode == MISSION &&
+  if ((s.mode == ROUTE && !s.longHaul) || (s.mode == MISSION &&
       (s.mission == M_GATE_RUSH || s.mission == M_MOVING || s.mission == M_RACE || s.mission == M_RIVER_RUN)))
     for (const auto &gate : s.g) includeRunway(gate.x, gate.y, 0);
   if (missionIs(s, M_HELIPADS))
@@ -2871,9 +2938,11 @@ static bool manualPowerAvailable(const Sim &s) {
   return s.plane != HELICOPTER && s.plane != GLIDER && s.mode != MISSION;
 }
 static void simStep(Sim &s, float inR, float inP, float dt) {
-  if (s.atcT > 0) s.atcT -= dt;
+  if (!s.replay) radioStep(s, dt);
+  if (s.atcT > 0 && !s.talkText[0]) s.atcT -= dt;  // short notices wait for the conversation to finish
+  if (s.phase != P_PARKED && s.phase != P_CRASHED && !s.replay) s.haulTime += dt;
   s.clockT += dt;
-  if (!s.clockStop) s.tod += dt / DAY_LEN;
+  if (!s.clockStop) s.tod += dt / (DAY_LEN * (s.longHaul ? 3 : 1));
   if (s.tod >= 1) s.tod -= 1;
   aiStep(s, dt);
   if (!s.replay) updateWingControls(s, dt);
@@ -2908,7 +2977,7 @@ static void simStep(Sim &s, float inR, float inP, float dt) {
       s.replay = false;
       s.recN = 0;
       if (s.afterLanding) landingFinished(s);
-      else atcSay(s, "GROUND: TAXI TO GATE %d", FREE_GATE(s.ap) + 1);
+      else radioVacated(s);
     }
     return;
   }
@@ -3012,6 +3081,8 @@ static void simStep(Sim &s, float inR, float inP, float dt) {
   if (s.phase == P_PUSHBACK) {
     float ox, oy;
     airportOrigin(s, s.ap, ox, oy);
+    const bool talks = radioTalks(s);
+    if (s.pb == 0 && talks && radioPending(s)) return;  // no moving before the controller says so
     if (s.pb == 0) {  // tug pushes straight back onto the apron lane
       approach(-4, 1.5f, 2);
       if (s.x <= s.wpx[0]) { s.x = s.wpx[0]; s.v = 0; s.pb = 1; }
@@ -3021,11 +3092,15 @@ static void simStep(Sim &s, float inR, float inP, float dt) {
       s.v = 0;
       if (fabsf(err) <= st) {
         s.yaw = want;
-        if (s.pb == 1) s.pb = 2;
-        else {
+        if (s.pb == 1) {
+          s.pb = 2;
+          if (talks) { s.talk = TALK_TAXI; radioSay(s, CALL_TAXI); }
+        } else {
+          if (talks && s.talk < TALK_TAKEOFF) { s.talk = TALK_TAKEOFF; radioSay(s, CALL_TAKEOFF); }
+          if (talks && radioPending(s)) return;
           s.phase = P_TAKEOFF;
           s.x = ox;
-          atcSay(s, "TOWER: RWY %s CLEARED FOR TAKEOFF", rwyName(s.tyaw));
+          if (!talks) atcSay(s, "TOWER: RWY %s CLEARED FOR TAKEOFF", rwyName(s.tyaw));
           return;
         }
       } else {
@@ -3033,9 +3108,20 @@ static void simStep(Sim &s, float inR, float inP, float dt) {
       }
     } else {  // pb 2: taxi along the apron lane, across the link, onto the runway centreline
       // hold short while traffic is on the runway or about to land
-      if (s.wi == 1 && fabsf(s.x - ox) < RWY_HW + 25 && fabsf(s.x - ox) > RWY_HW + 5 && runwayBusy(s, s.ap, -1)) {
+      if (talks && s.longHaul && s.wi == 0 && radioPending(s)) { s.v = 0; return; }
+      if (talks && s.longHaul && s.wi == 1 && s.talk == TALK_TAXI) { s.talk = TALK_TOWER; radioSay(s, CALL_TOWER_OUT); }
+      const bool holding = s.wi == 1 && fabsf(s.x - ox) < RWY_HW + 25 && fabsf(s.x - ox) > RWY_HW + 5;
+      if (holding && talks && s.talk < TALK_LINE_UP) {
         s.v = 0;
-        if (!s.holdMsg) { atcSay(s, "TOWER: HOLD SHORT RWY %s, TRAFFIC", rwyName(s.tyaw)); s.holdMsg = true; }
+        bool busy = runwayBusy(s, s.ap, -1);
+        if (busy && !s.holdMsg) { radioSay(s, CALL_HOLD); s.holdMsg = true; }
+        if (!busy) { s.talk = TALK_LINE_UP; radioSay(s, CALL_LINE_UP); }
+        return;
+      }
+      if (holding && talks && radioPending(s)) { s.v = 0; return; }
+      if (holding && s.talk != TALK_LINE_UP && runwayBusy(s, s.ap, -1)) {
+        s.v = 0;
+        if (!s.holdMsg && !talks) { atcSay(s, "TOWER: HOLD SHORT RWY %s, TRAFFIC", rwyName(s.tyaw)); s.holdMsg = true; }
         return;
       }
       float d = steerTo(s.wpx[s.wi], s.wpy[s.wi], 15);
@@ -3084,7 +3170,8 @@ static void simStep(Sim &s, float inR, float inP, float dt) {
         missionEnd(s, s.ap == s.target, s.mtime < par * 1.15f ? 3 : s.mtime < par * 1.5f ? 2 : 1, b);
         return;
       }
-      atcSay(s, "GROUND: WELCOME TO %s", AIRPORT_LAYOUTS[s.ap].name);
+      radioClear(s);
+      atcSay(s, "WELCOME TO %s", s.longHaul ? HAUL_LANDS[haulLocation(s, s.ap)].city : AIRPORT_LAYOUTS[s.ap].name);
       endFlight(s, P_PARKED);
       return;
     }
@@ -3105,11 +3192,12 @@ static void simStep(Sim &s, float inR, float inP, float dt) {
   const float DRAG = planeDrag(s.plane);
   // hands-off autopilot: hold the board level for 4 s in cruise and it flies itself (heading + altitude);
   // tilt it again to take over
-  if (s.apEnabled && !s.deckAP && !s.deckGoAround && s.phase == P_AIR && !isExtraMission(s)) {
+  if ((s.apEnabled || s.longHaul) && !s.deckAP && !s.deckGoAround && s.phase == P_AIR && !isExtraMission(s)) {
     bool level = fabsf(inR) < 4 && fabsf(inP) < 4;
     if (s.apOn && (fabsf(inR) > 8 || fabsf(inP) > 8)) { s.apOn = false; s.apStill = 0; flashMsg(s, "AP OFF", false); }
     s.apStill = level ? s.apStill + dt : 0;
-    if (!s.apOn && s.apStill > 4 && s.h > 80 && s.landClr < 0 && !(missionIs(s, M_AERO) || missionIs(s, M_AIRSHOW)) &&
+    if (s.longHaul && s.apOn && s.h < 55 && s.talk > TALK_AIRBORNE) { s.apOn = false; s.apStill = 0; flashMsg(s, "FLY THE LANDING", true); }
+    if (!s.apOn && s.apStill > (s.longHaul ? 2.5f : 4) && s.h > (s.longHaul ? 150 : 80) && (s.longHaul || s.landClr < 0) && !(missionIs(s, M_AERO) || missionIs(s, M_AIRSHOW)) &&
         s.plane != HELICOPTER) {
       s.apOn = true;
       s.apHdg = s.yaw;
@@ -3120,6 +3208,13 @@ static void simStep(Sim &s, float inR, float inP, float dt) {
       float wantBank = fmaxf(-0.4f, fminf(0.4f, wrapPi(s.apHdg - s.yaw) * 1.5f));
       inR = (wantBank - s.bank) * RAD * 0.6f;
       float wantPitch = atan2f(s.apAlt - s.h, 600);
+      if (s.longHaul) {
+        haulSteer(s, wantBank, wantPitch);
+        inR = (wantBank - s.bank) * RAD * 0.6f;
+        s.apHdg = s.yaw;
+        float slope;
+        s.apAlt = haulProfile(s, haulToGo(s), slope);
+      }
       inP = (wantPitch - s.pitch) * RAD * 2 + (wantPitch > s.pitch ? 3 : -3);
     }
   } else {
@@ -3264,13 +3359,14 @@ static void simStep(Sim &s, float inR, float inP, float dt) {
     s.pitch += q * dt;
     s.yaw += L * sb / (s.v * fmaxf(cp, 0.2f)) * dt;
     if (s.yaw > M_PI) s.yaw -= 2 * M_PI; else if (s.yaw < -M_PI) s.yaw += 2 * M_PI;
-    float vt = s.gate >= NG - 3 && (s.mode == ROUTE || s.mode == LANDING || s.h < 100) ? plane.approach : plane.cruise;  // autothrottle: slow down for the approach
+    float vt = s.longHaul ? (haulToGo(s) < haulFinal(s.plane) + 600 && s.h < 1500 ? plane.approach : s.h > 2500 ? plane.cruise * 1.1f : plane.cruise) :
+               s.gate >= NG - 3 && (s.mode == ROUTE || s.mode == LANDING || s.h < 100) ? plane.approach : plane.cruise;  // autothrottle: slow down for the approach
     if (s.mode == MISSION && s.mission == M_REFUEL) vt = s.tkV + fmaxf(-10, fminf(15, (s.tkY - s.y - 40) * 0.08f));  // close up on the tanker
     if (s.mode == MISSION && s.mission == M_SKYDIVE && !s.jumped) vt = fminf(vt, dropSpeedLimit(s) - 6);  // jump speed
     // formation: behind an airborne AI within 3 km, heading roughly the same way -> match its speed,
     // plus a bit to close in, and hold ~90 m behind it
     s.lead = -1;
-    if (s.h > 100 || s.vs >= 0) {  // not while landing: departing traffic would drag you down the runway
+    if (!s.longHaul && (s.h > 100 || s.vs >= 0)) {  // not while landing: departing traffic would drag you down the runway
       float fx = sinf(s.yaw), fy = cosf(s.yaw), best = 3000;
       for (int i = 0; i < s.nai; i++) {
         const Sim::Ai &a = s.ai[i];
@@ -3411,7 +3507,7 @@ static void simStep(Sim &s, float inR, float inP, float dt) {
         return;
       }
       if (s.afterLanding) { landingFinished(s); return; }
-      atcSay(s, "GROUND: TAXI TO GATE %d", FREE_GATE(s.ap) + 1);
+      radioVacated(s);
     }
   } else {  // P_TAXI: tilt left/right steers, forward = faster, back = slow / stop
     bool paved = pavedAt(s, s.x, s.y);
@@ -3436,8 +3532,9 @@ static void simStep(Sim &s, float inR, float inP, float dt) {
   if (s.pitch > 80 * DEG) s.pitch = 80 * DEG; else if (s.pitch < -80 * DEG) s.pitch = -80 * DEG;
 
   float px = s.x, py = s.y, cp = cosf(s.pitch), sp = sinf(s.pitch);
-  s.x += s.v * cp * sinf(s.yaw) * dt;
-  s.y += s.v * cp * cosf(s.yaw) * dt;
+  const float ground = s.longHaul ? airspeedGain(s.h) : 1;
+  s.x += s.v * ground * cp * sinf(s.yaw) * dt;
+  s.y += s.v * ground * cp * cosf(s.yaw) * dt;
   if (s.phase == P_AIR) s.x += s.wind * dt;  // crosswind drift
   float gust = s.phase == P_AIR ? weatherTurbulence(s) : 0;
   if (gust > 0) {
@@ -3447,7 +3544,7 @@ static void simStep(Sim &s, float inR, float inP, float dt) {
     s.h += (sinf(t * 1.1f + 2.1f) + 0.6f * sinf(t * 3.7f)) * 1.8f * k * dt;
   }
   if (s.mode == MISSION) s.mtime += dt;
-  s.vs = s.phase == P_ROLLOUT ? 0 : s.v * sp;
+  s.vs = s.phase == P_ROLLOUT ? 0 : s.v * ground * sp;
   if (s.phase != P_ROLLOUT) s.h += s.vs * dt;
   if (s.plane == GLIDER && s.phase == P_AIR) {  // rising air: thermals on a 1.8 km grid
     float lift = thermalLift(s, s.x, s.y);
@@ -3456,8 +3553,9 @@ static void simStep(Sim &s, float inR, float inP, float dt) {
     s.glideDist += s.v * dt;
     s.gear = 1;  // fixed wheel
   }
-  if (s.h >= FLIGHT_CEILING) {
-    s.h = FLIGHT_CEILING;
+  const float ceiling = s.longHaul ? 13500 : FLIGHT_CEILING;
+  if (s.h >= ceiling) {
+    s.h = ceiling;
     s.vs = fminf(s.vs, 0);
   }
 
@@ -3534,6 +3632,23 @@ static void simStep(Sim &s, float inR, float inP, float dt) {
       float toGo = north ? oy - s.y : south ? s.y - (oy + RWY_LEN) : -1;
       if (toGo > 0 && toGo < 4500 && fabsf(s.x - ox) < 400) {
         bool busy = runwayBusy(s, ap, -1);
+        if (radioTalks(s)) {
+          if (s.talkAirport != ap || s.talk != TALK_TOWER_IN) {
+            s.talk = TALK_TOWER_IN;
+            s.talkAirport = ap;
+            s.holdMsg = false;
+            radioSay(s, CALL_FINAL);
+          }
+          s.talkNorth = north;
+          if (busy) {
+            if (!s.holdMsg) radioSay(s, CALL_CONTINUE);
+            s.holdMsg = true;
+            break;
+          }
+          s.landClr = ap;
+          radioSay(s, CALL_LAND);
+          break;
+        }
         s.landClr = ap;
         atcSay(s, busy ? "TOWER: RWY %s TRAFFIC ON RWY, CONTINUE" : "TOWER: RWY %s CLEARED TO LAND", north ? "36" : "18");
         break;
@@ -3544,11 +3659,12 @@ static void simStep(Sim &s, float inR, float inP, float dt) {
     if (hypotf(s.x - ox, s.y - (oy + RWY_LEN / 2)) > 7000) s.landClr = -1;
   }
 
+  if (radioTalks(s)) radioFlight(s);
   s.airT += dt;
   s.cntAir += dt;
   if (s.mode == ROUTE || s.mode == FREEPLAY || missionIs(s, M_FUEL)) {
     float burn = missionIs(s, M_FUEL) ? 1 + fabsf(s.bank) * 0.7f + fmaxf(0, s.vs) * 0.14f : 1;
-    s.fuel -= burn * dt / (14 * 60);
+    s.fuel -= burn * dt / ((s.longHaul ? 26 : 14) * 60);
     if (s.fuel <= 0 && !s.noEngine) {
       s.fuel = 0;
       s.noEngine = true;
@@ -3580,7 +3696,7 @@ static void simStep(Sim &s, float inR, float inP, float dt) {
     if (s.h < 40 && s.gear < 1 && s.vs < -0.5f && s.flashT <= 0) flashMsg(s, "GEAR UP!", false);
   }
   // birds: a flock crosses in front of you now and then
-  if ((s.birdT -= dt) <= 0) {
+  if (s.h < 1500 && (s.birdT -= dt) <= 0) {
     s.birdT = 40 + frand(s.rng) * 50;
     float side = frand(s.rng) < 0.5f ? -1 : 1, fx = sinf(s.yaw), fy = cosf(s.yaw);
     s.birdX = s.x + fx * 450 - fy * side * 160;
@@ -3844,7 +3960,7 @@ static void simStep(Sim &s, float inR, float inP, float dt) {
       if (s.vs < -2.7f) s.gearWear = true;
       flashMsg(s, s.gearWear ? "GEAR DAMAGE" : "TOUCHDOWN", !s.gearWear);
     } else {
-      flashMsg(s, rw ? "HARD LANDING" : "CRASHED", false);
+      flashMsg(s, rw ? "HARD LANDING" : overSea(s, s.x, s.y) ? "DITCHED IN THE SEA" : "CRASHED", false);
       endFlight(s, P_CRASHED);
     }
   }
@@ -3876,6 +3992,9 @@ struct View {
   struct GroundAirport { int32_t x, y; uint8_t id; };
   int32_t bayXq, bayYq;  // the bay's centre (1/64 m) for the ground pass
   bool bayOn, island;
+  bool sea;                  // long haul: water between the two coasts (1/64 m)
+  int32_t coastSouth, coastNorth;
+  int cloudSheet, sheetRatio;  // cloud seen from above: strength 0..32, layer distance / ground distance * 1024
   GroundAirport fields[MAX_AIRPORTS];  // visible runway thresholds in 1/64 m
   int nfields;
   Seg seg[NG * 4];
@@ -3904,7 +4023,8 @@ struct View {
   // night: point lights (stars, runway/taxiway lights) drawn on the ground; nav lights drawn last
   struct Light { int16_t x, y; uint16_t c; uint8_t sz; };
   Light glow[440], nav[40];
-  struct TaxiSign { int16_t x, y; const char *label; } taxiSigns[6];
+  // Board position of a pixel: column = a / w, row = b / w, each linear in x and y (constant, per x, per y; half pixels).
+  struct TaxiSign { int64_t a[3], b[3], w[3]; int16_t x0, x1, y0, y1; const char *label; } taxiSigns[6];
   int taxiSignCount;
   struct Tag { int16_t x, y; char name[9]; bool lead; } tag[MAX_AIRPORTS * 2];
   int ntag;
@@ -4338,6 +4458,11 @@ static void simView(const Sim &s0, View &v) {
   v.bayXq = (int32_t)(s.bayX * 64);
   v.bayYq = (int32_t)(s.bayY * 64);
   v.island = fullMap(s);
+  v.sea = s.longHaul;
+  v.coastSouth = (int32_t)(COAST * 64);
+  v.coastNorth = (int32_t)((s.airports[1].y - COAST) * 64);
+  v.cloudSheet = s.longHaul ? (int)fmaxf(0, fminf(30, (ez - 1500) / 60)) : 0;
+  v.sheetRatio = (int)(1024 * (1 - 900 / fmaxf(1000, ez)));
   // only airports near enough to show up before the haze are checked per pixel
   v.nfields = 0;
   for (int ap = 0; ap < airportCount(s); ap++) {
@@ -4345,12 +4470,15 @@ static void simView(const Sim &s0, View &v) {
     float east = a.x + AIRPORT_LAYOUTS[ap].eastEdge();
     float dx = fmaxf(0, fmaxf(a.x - 400 - ex, ex - east));
     float dy = fmaxf(0, fmaxf(a.y - ey, ey - (a.y + RWY_LEN)));
-    if (dx * dx + dy * dy > 3200.0f * 3200.0f) continue;
+    const float range = 3200 + fmaxf(0, eye - 1400) * 2;
+    if (dx * dx + dy * dy > range * range) continue;
     v.fields[v.nfields++] = {(int32_t)lroundf(a.x * 64), (int32_t)lroundf(a.y * 64), uint8_t(ap)};
   }
   // inv = hq*4096/-rz ~= 6.4 * ground distance (m). Checker detail out to where a pixel spans half a tile.
   v.invA = lroundf(6.4f * sqrtf(2560 * eye));
   v.invH = lroundf(6.4f * (2600 + fmaxf(0, eye - 1400) * 1.65f));
+  if (s.longHaul)  // much clearer from high up, but never so far that both coasts show
+    v.invH = lroundf(6.4f * fminf(s.airports[1].y * 0.5f - COAST - 2500, 2600 + fmaxf(0, eye - 400) * 5));
   v.sim = &s;
 
   profMark(0);
@@ -4477,6 +4605,10 @@ static void simView(const Sim &s0, View &v) {
       v.sunOn = v.sunOn && ez > 200;
     }
   }
+  if (s.longHaul && ez > 2000) {  // the sky deepens towards space as you climb
+    const float depth = fminf(1, (ez - 2000) / 10000) * 200;
+    for (int i = 0; i < 10; i++) PAL.sky[i] = mix565(PAL.sky[i], PAL.night ? RGB(0, 0, 8) : RGB(6, 26, 92), (int)(depth * i / 9));
+  }
   for (int i = 0; i < 80; i++) PAL.fine[i] = i >= 72 ? PAL.sky[9] : mix565(PAL.sky[i / 8], PAL.sky[i / 8 + 1], i % 8 * 32);
   if (v.deck) v.hq = lroundf(fmaxf(1, eye - v.layerZ) * 64);          // the cloud top is the floor
   if (v.fog > 0) v.invH = lroundf(6.4f * (2600 - v.fog * 2550));      // in cloud: ~50 m visibility
@@ -4562,18 +4694,60 @@ static void simView(const Sim &s0, View &v) {
     float ox, oy;
     airportOrigin(s, s.ap, ox, oy);
     const AirportLayout &field = AIRPORT_LAYOUTS[s.ap];
-    const float sy[] = {field.takeoffSouth, field.takeoffNorth, field.gateY(FREE_GATE(s.ap))};
-    const char *labels[] = {"A / 18", "B / 36", "C / GATES"};
-    for (int i = 0; i < 3; ++i) {
+    // boards stand on the grass between taxiway and runway, square to the taxiway and lettered on both faces
+    struct { float y; const char *north, *south; } const boards[] = {
+        {field.takeoffSouth, "<A>|<18-36", "18-36>|<A>"}, {field.takeoffNorth, "<B>|<18-36", "18-36>|<B>"},
+        {field.gateY(FREE_GATE(s.ap)) + 30, "<C>|GATES>", "<GATES|<C>"}};
+    for (const auto &board : boards)
       for (int side = -1; side <= 1; side += 2) {
-        int32_t q[3];
-        camF(ox + field.taxi + side * (TAXI_HALF + 4), oy + sy[i] + side * 9, 2.5f, q);
-        if (q[2] < 48 || q[2] > 280 * 16 || q[2] > lightVis) continue;
-        int x = CX + focal * q[0] / q[2], y = CY - focal * q[1] / q[2];
-        if (x >= 0 && x < W && y >= 0 && y < H)
-          v.taxiSigns[v.taxiSignCount++] = {(int16_t)x, (int16_t)y, labels[i]};
+        const float wy = oy + board.y + side * (CONN_HW + 5), wx = ox + field.taxi - TAXI_HALF - 9;
+        const bool fromSouth = ey < wy;  // which face you see
+        const char *label = fromSouth ? board.north : board.south;
+        const float height = 2.6f, width = height * (strlen(label) * 6 + 5) / 11.0f, foot = 0.95f;
+        const float right = fromSouth ? 1 : -1;  // the board's reading direction, east or west
+        View::TaxiSign sign;
+        float origin[3], c[4][3];
+        cam(wx - right * width / 2, wy, foot + height, origin);  // top left corner
+        bool visible = true;
+        float lowX = 1e9f, highX = -1e9f, lowY = 1e9f, highY = -1e9f;
+        for (int k = 0; k < 4; k++) {
+          cam(wx + right * width * (k == 1 || k == 2 ? 0.5f : -0.5f), wy, k < 2 ? foot + height : 0, c[k]);
+          if (c[k][2] < 1.5f || c[k][2] > 700 || c[k][2] * 16 > lightVis) { visible = false; break; }
+          float px = CX + focal * c[k][0] / c[k][2], py = CY - focal * c[k][1] / c[k][2];
+          lowX = fminf(lowX, px); highX = fmaxf(highX, px); lowY = fminf(lowY, py); highY = fmaxf(highY, py);
+        }
+        if (!visible || highX < 0 || lowX >= W || highY < 0 || lowY >= H || highX - lowX < 1.5f) continue;
+        // Invert pixel -> board: ray = (px, py, focal); solve ray * t = origin + a * across + b * down.
+        const float across[3] = {R[0] * right, U[0] * right, F[0] * right}, down[3] = {-R[2], -U[2], -F[2]};
+        auto cross = [](const float *a, const float *b, float *o) {
+          o[0] = a[1] * b[2] - a[2] * b[1]; o[1] = a[2] * b[0] - a[0] * b[2]; o[2] = a[0] * b[1] - a[1] * b[0];
+        };
+        float na[3], nb[3], nw[3];
+        cross(down, origin, na);
+        cross(origin, across, nb);
+        cross(across, down, nw);
+        // fixed point: w is about a million across the board, columns and rows are font dots
+        const float px0 = lowX - CX, py0 = CY - lowY, atCorner = nw[0] * px0 + nw[1] * py0 + nw[2] * focal;
+        if (fabsf(atCorner) < 1e-6f) continue;
+        const float unit = 1048576.0f / atCorner, dots[3] = {(strlen(label) * 6 + 5) / width, 11 / height, 1};
+        const float *from[3] = {na, nb, nw};
+        int64_t *to[3] = {sign.a, sign.b, sign.w};
+        for (int k = 0; k < 3; k++) {
+          const float m = unit * dots[k], *n = from[k];
+          to[k][0] = (int64_t)((n[2] * focal + n[0] * (0.25f - CX) + n[1] * (CY - 0.25f)) * m);
+          to[k][1] = (int64_t)(n[0] * 0.5f * m);
+          to[k][2] = (int64_t)(-n[1] * 0.5f * m);
+        }
+        sign.x0 = fmaxf(0, floorf(lowX)); sign.x1 = fminf(W - 1, ceilf(highX));
+        sign.y0 = fmaxf(0, floorf(lowY)); sign.y1 = fminf(H - 1, ceilf(highY));
+        sign.label = label;
+        v.taxiSigns[v.taxiSignCount++] = sign;
       }
-    }
+  }
+  if (seeGround && ez < 65 && s.ap < airportCount(s)) {
+    float ox, oy;
+    airportOrigin(s, s.ap, ox, oy);
+    const AirportLayout &field = AIRPORT_LAYOUTS[s.ap];
     if (PAL.night && (s.phase == P_TAXI || s.phase == P_PARKING || s.phase == P_ROLLOUT)) {
       float gx, gy;
       parkPoint(s, s.ap, gx, gy);
@@ -4687,6 +4861,7 @@ static void simView(const Sim &s0, View &v) {
         uint32_t h = hash2(i, j, 31);
         if ((h & 3) == 0) continue;  // 3 of 4 cells have a town
         float tx = (i + 0.2f + ((h >> 4) & 255) / 420.0f) * CELL, ty = (j + 0.2f + ((h >> 12) & 255) / 420.0f) * CELL;
+        if (overSea(s, tx, ty)) continue;
         bool nearField = false;  // keep airports dark around their runways
         for (int ap = 0; ap < airportCount(s); ap++)
           if (fabsf(tx - s.airports[ap].x) < 900 && ty > s.airports[ap].y - 1200 && ty < s.airports[ap].y + RWY_LEN + 1200) nearField = true;
@@ -5166,7 +5341,7 @@ static void simView(const Sim &s0, View &v) {
     }
     // buildings everywhere: one per 200 m cell (denser and taller in towns), nearest first, kept off the
     // airports and their approaches, lakes, roads and mountains
-    if (seeGround && !(missionIs(s, M_HISTORY) && s.extra.stage)) {
+    if (seeGround && ez < 3000 && !(missionIs(s, M_HISTORY) && s.extra.stage)) {
       const float cell = city ? float(1 << CITY_BLOCK_SHIFT) : 200.0f;
       const int limit = city ? MAX_BUILDINGS : 28, reach = city ? 14 : 5;
       int ci = (int)floorf(ex / cell), cj = (int)floorf(ey / cell);
@@ -5816,7 +5991,7 @@ static void simView(const Sim &s0, View &v) {
     for (int i = 1; i < v.nspr; i++) if (v.spr[i].z > v.spr[far].z) far = i;
     if (sp_.z < v.spr[far].z) v.spr[far] = sp_;
   };
-  if (s.weather == WX_CLEAR || s.weather == WX_CLOUDY || s.weather == WX_WINDY) {  // fair-weather clouds
+  if (ez < 3000 && (s.weather == WX_CLEAR || s.weather == WX_CLOUDY || s.weather == WX_WINDY)) {  // fair-weather clouds
     const float CELL = 600;
     int ci = (int)floorf(s.x / CELL), cj = (int)floorf(s.y / CELL);
     for (int j = cj - 7; j <= cj + 7; j++)
@@ -5866,7 +6041,7 @@ static void simView(const Sim &s0, View &v) {
           float lx = (wx - s.lakes[k].x) / s.lakes[k].r, ly = (wy - s.lakes[k].y) / (s.lakes[k].r * 0.8f);
           inLake = lx * lx + ly * ly < 1.1f;
         }
-        if (inLake) continue;
+        if (inLake || overSea(s, wx, wy)) continue;
         // keep the airports (runway, apron, terminal) clear
         bool onField = false;
         for (int ap = 0; ap < airportCount(s); ap++) {
@@ -6015,7 +6190,7 @@ static void simView(const Sim &s0, View &v) {
   v.onPath = 0;
   v.arrowRed = false;
   bool hasGates = s.mode == ROUTE || missionIs(s, M_RIVER_RUN) || (s.mode == MISSION && (s.mission == M_GATE_RUSH || s.mission == M_MOVING || s.mission == M_RACE));
-  bool guided = s.mode == ROUTE || s.mode == LANDING || missionIs(s, M_BUSH) ||
+  bool guided = (s.mode == ROUTE && (!s.longHaul || (s.talk >= TALK_APPROACH && haulToGo(s) < haulFinal(s.plane)))) || s.mode == LANDING || missionIs(s, M_BUSH) ||
                 missionIs(s, M_RIVER_RUN) ||
                 (finishesOnRunway(s) && (!missionIs(s, M_GO_AROUND) || s.goAroundStage == 2)) ||
                 (s.mode == MISSION && (s.mission == M_BB_POWER || s.mission == M_BB_DIVERT)) ||
@@ -6026,7 +6201,12 @@ static void simView(const Sim &s0, View &v) {
     int np = 0;
     auto push = [&](float x, float y, float z) { px[np] = x; py[np] = y; pz[np] = z; np++; };
     if (hasGates && s.gate > 0 && s.gate <= NG) push(s.g[s.gate - 1].x, s.g[s.gate - 1].y, s.g[s.gate - 1].z);
-    else push(s.rox, s.roy, s.roz);
+    else if (s.longHaul) {  // the ILS beam
+      float lx, ly;
+      int ldir;
+      legDest(s, lx, ly, ldir);
+      push(lx, ly - ldir * haulFinal(s.plane), haulFinal(s.plane) * HAUL_GLIDE);
+    } else push(s.rox, s.roy, s.roz);
     if (hasGates) for (int i = s.gate; i < NG; i++) push(s.g[i].x, s.g[i].y, s.g[i].z);
     if (!(s.mode == MISSION && (s.mission == M_GATE_RUSH || s.mission == M_MOVING || s.mission == M_RACE || s.mission == M_RIVER_RUN))) {
       float dtx, dty;
@@ -6201,6 +6381,7 @@ static void simView(const Sim &s0, View &v) {
   bool ground = s.phase == P_ROLLOUT || s.phase == P_TAXI || s.phase == P_PARKING;
   if (s.phase == P_PUSHBACK) snprintf(v.gate, sizeof v.gate, "TO RUNWAY");
   else if (ground) snprintf(v.gate, sizeof v.gate, "TO GATE");
+  else if (s.longHaul) snprintf(v.gate, sizeof v.gate, "%s %dKM", HAUL_LANDS[haulLocation(s, destAirport(s))].city, (int)fmaxf(0, haulToGo(s) / 1000));
   else if (s.gate < NG) snprintf(v.gate, sizeof v.gate, "GATE %d/%d", s.gate + 1, NG);
   else if (s.mode == LANDING) snprintf(v.gate, sizeof v.gate, "APPROACH %d", s.lvl + 1);
   else if (missionIs(s, M_THERMAL_XC)) snprintf(v.gate, sizeof v.gate, "THERMAL XC");
@@ -6308,7 +6489,7 @@ static void simView(const Sim &s0, View &v) {
       }
       default: snprintf(v.hint, sizeof v.hint, "%s", s.passDone ? "NOW LAND" : "LOW PASS UNDER 30M"); break;
     }
-  } else if (s.phase == P_AIR && (s.mode == ROUTE || s.mode == LANDING) && s.gate >= NG)
+  } else if (s.phase == P_AIR && (s.mode == ROUTE || s.mode == LANDING) && s.gate >= NG && (!s.longHaul || haulToGo(s) < haulFinal(s.plane)))
     snprintf(v.hint, sizeof v.hint, "LAND ON RUNWAY");
   if (s.phase == P_AIR && s.mode == MISSION && s.mission == M_FORMATION) {
     snprintf(v.hint, sizeof v.hint, "FORMATION %d/60S", (int)s.passDist);
@@ -6335,6 +6516,10 @@ static void simView(const Sim &s0, View &v) {
   } else {
     snprintf(v.end1, sizeof v.end1, "CRASHED");
     snprintf(v.end2, sizeof v.end2, "%s  GATES %d/%d", s.flash ? s.flash : "", s.gatesHit, NG);
+  }
+  if (s.longHaul) {
+    if (s.phase == P_PARKED) snprintf(v.end2, sizeof v.end2, "TOUCHDOWN %.1f M/S  TIME %d:%02d", s.tdVs, (int)s.haulTime / 60, (int)s.haulTime % 60);
+    else snprintf(v.end2, sizeof v.end2, "%s", s.flash ? s.flash : "");
   }
   if (s.mode == FREEPLAY) {
     if (s.phase == P_PARKED) snprintf(v.end2, sizeof v.end2, "TOUCHDOWN %.1f m/s", s.tdVs);
@@ -6639,6 +6824,54 @@ static inline void drawPTri(Strip &st, const PTri &q) {
   fillTriI(st, q.p, q.c, true);
 }
 
+// A taxiway guidance board, seen in true perspective: every pixel is traced back onto the board.
+// Label: '<' and '>' are arrows, '|' divides two panels.
+static void drawTaxiSign(Strip &st, const View::TaxiSign &q) {
+  static constexpr uint8_t ARROW[5] = {0x08, 0x1C, 0x2A, 0x08, 0x08};  // font columns, pointing left
+  const int letters = strlen(q.label), columns = letters * 6 + 5;
+  const uint16_t YELLOW = dim565(RGB(238, 200, 40), PAL.night ? 256 : PAL.light), FRAME = dim565(RGB(28, 28, 30), PAL.light),
+                 POST = dim565(RGB(150, 152, 155), PAL.light);
+  auto sample = [&](int column, int row) -> int {  // 0 panel, 1 ink or frame
+    if (row <= 0 || row >= 10 || column <= 0 || column >= columns - 1) return 1;
+    column -= 3; row -= 2;
+    if (column < 0 || column >= letters * 6) return 0;
+    char ch = q.label[column / 6];
+    int part = column % 6;
+    if (ch == '|') return part == 2;
+    if (part == 5 || row < 0 || row > 6) return 0;
+    if (ch == '<') return ARROW[part] >> row & 1;
+    if (ch == '>') return ARROW[4 - part] >> row & 1;
+    return FONT5X7[(uint8_t)ch * 5 + part] >> row & 1;
+  };
+  for (int y = q.y0 > st.y0 ? q.y0 : st.y0; y <= q.y1 && y < st.y0 + STRIP; y++) {
+    int32_t a[2], b[2], w[2];
+    for (int k = 0; k < 2; k++) {
+      a[k] = (int32_t)(q.a[0] + q.a[1] * (q.x0 * 2) + q.a[2] * (y * 2 + k));
+      b[k] = (int32_t)(q.b[0] + q.b[1] * (q.x0 * 2) + q.b[2] * (y * 2 + k));
+      w[k] = (int32_t)(q.w[0] + q.w[1] * (q.x0 * 2) + q.w[2] * (y * 2 + k));
+    }
+    for (int x = q.x0; x <= q.x1; x++) {
+      int ink = 0, panel = 0, post = 0;
+      for (int k = 0; k < 4; k++) {  // four samples a pixel keep distant lettering clean
+        const int r = k >> 1;
+        if (w[r] > 1024 && a[r] >= 0 && b[r] >= 0) {
+          int column = a[r] / w[r], row = b[r] / w[r];
+          if (column < columns) {
+            if (row < 11) { if (sample(column, row)) ink++; else panel++; }
+            else if (row < 15) post += (column + columns / 8) % (columns / 4) == 0;
+          }
+        }
+        a[r] += (int32_t)q.a[1]; b[r] += (int32_t)q.b[1]; w[r] += (int32_t)q.w[1];
+      }
+      uint16_t &p = st.buf[(y - st.y0) * W + x];
+      if (ink + panel) {
+        uint16_t c = blend565(YELLOW, FRAME, ink * 32 / (ink + panel));
+        p = ink + panel == 4 ? c : blend565(p, c, (ink + panel) * 8);
+      } else if (post) p = blend565(p, POST, post * 8);
+    }
+  }
+}
+
 // Where to go next: the gate, the mission target or the runway. Returns its kind, or null in open freeplay.
 static const char *navTarget(const Sim &s, float &x, float &y) {
   float z;
@@ -6749,6 +6982,23 @@ static void drawSim(Strip &st, const View &v, bool photoQuality = false) {
   const int32_t f = v.focal;
   const int32_t RW = (int32_t)(RWY_HW * 64), RL = (int32_t)(RWY_LEN * 64), R2C = (int32_t)(RWY2_X * 64);
   bool prevSimple = false;
+  CloudNoise wide, fine;
+  const uint16_t SEA = mix565(PAL.sky[4], mix565(LOCATIONS[v.sim->homeLand].water, LOCATIONS[v.sim->awayLand].water,
+                                                 v.sea ? (int)fmaxf(0, fminf(256, 256 * v.sim->y / v.sim->airports[1].y)) : 0), 168),
+                 SWELL = blend565(SEA, PAL.sky[1], 7), SAND = dim565(RGB(222, 205, 158), PAL.light);
+  constexpr int32_t SHORE = 1100 * 64, CITY_FAR = (int32_t)(6.4f * 4200);
+  // long haul: sea or beach at this point? Leaves land to the code below.
+  auto atSea = [&](int32_t gx, int32_t gy, int32_t inv, uint16_t &c) {
+    if (gy < v.coastSouth - SHORE || gy > v.coastNorth + SHORE) return false;
+    int32_t depth = SHORE;  // how far out from the shore
+    if (gy < v.coastSouth + SHORE) depth = gy - v.coastSouth - coastOffset(gx);
+    else if (gy > v.coastNorth - SHORE) depth = v.coastNorth + coastOffset(gx) - gy;
+    if (depth < -45 * 64) return false;
+    if (depth < 0) c = SAND;
+    else if (depth < 120 * 64) c = blend565(SEA, SAND, 12 - depth / (10 * 64));  // shallows
+    else c = inv < v.invA && (hash2(gx >> 10, gy >> 9, 3) & 7) == 0 ? SWELL : SEA;
+    return true;
+  };
   for (int row = 0; row < STRIP; row++) {
     // rows with only sky and far ground barely differ from the one above: copy every other one
     if (!photoQuality && (row & 1) && prevSimple) {
@@ -6772,14 +7022,17 @@ static void drawSim(Strip &st, const View &v, bool photoQuality = false) {
         int b = rz >> 8;
         c = SKY[b > 79 ? 79 : b];
       } else {
-        int32_t inv = (v.hq << 12) / -rz;
+        // unsigned: from cruising height this passes 2^31
+        const uint32_t far = ((uint32_t)v.hq << 12) / (uint32_t)-rz;
+        int32_t inv = far > (uint32_t)v.invH ? v.invH + 1 : (int32_t)far;
         invp = inv;
         if (inv > v.invH) c = HAZE;
         else {
           int32_t gx = v.px + (int32_t)((int64_t(rx) * inv) >> 12);
           int32_t gy = v.py + (int32_t)((int64_t(ry) * inv) >> 12);
           if (v.deck) {  // above the overcast: soft white cloud deck
-            c = PAL.cloudW;  (void)gx; (void)gy;
+            c = blend565(PAL.cloudG, PAL.cloudW, (wide.at(gx, gy, 15, 61) * 3 + fine.at(gx, gy, 13, 62)) >> 5);
+            if (inv > invF) c = blend565(c, HAZE, (inv - invF) * fadeScale >> 16);
             p[x] = last = c;
             if (step == 2) p[x + 1] = c;
             continue;
@@ -6873,6 +7126,7 @@ static void drawSim(Strip &st, const View &v, bool photoQuality = false) {
             uint32_t h = (uint32_t)((gx >> 8) * 31) ^ (uint32_t)((gy >> 7) * 17);
             bool car = !historic && inv < v.invA && ((gx >> 8) % 3) && ((gy >> 7) & 1) && (h & 3);
             c = historic ? G1 : !car ? ROAD : dim565(h & 4 ? RGB(206, 148, 82) : RGB(214, 214, 210), PAL.light);
+          } else if (v.sea && atSea(gx, gy, inv, c)) {
           } else if (v.bayOn && abs(gx - v.bayXq) < (int32_t)(BAY_R * 64) && abs(gy - v.bayYq) < (int32_t)(BAY_R * 0.8f * 64)) {
             // the bay: an oval of water, with the island in the middle
             int64_t dx = (gx - v.bayXq) >> 6, dy = (gy - v.bayYq) >> 6;
@@ -6882,7 +7136,7 @@ static void drawSim(Strip &st, const View &v, bool photoQuality = false) {
             else c = FLAT;
           } else if (cityAirport) {
             c = FLAT;
-          } else if (city && inv < 6.4f * 4200) {
+          } else if (city && inv < CITY_FAR) {
             constexpr int SHIFT = CITY_BLOCK_SHIFT + 6;
             constexpr int MASK = (1 << SHIFT) - 1;
             constexpr int STREET = 8 * 64;
@@ -6898,6 +7152,12 @@ static void drawSim(Strip &st, const View &v, bool photoQuality = false) {
             int32_t tx = (gx + ty * 5003) >> 13;  // every row of fields is shifted, so they don't line up in a grid
             uint32_t h = (uint32_t)(tx * 0x9E37) ^ (uint32_t)(ty * 0x79B9);
             c = FARM[((h >> 7 ^ h >> 3) & 7) * 2 + (inv < v.invA ? ((gx >> 11) + (gy >> 11)) & 1 : 0)];
+          }
+          if (v.cloudSheet) {
+            int32_t layer = (int32_t)((int64_t)inv * v.sheetRatio >> 10);
+            int32_t cx = v.px + (int32_t)((int64_t(rx) * layer) >> 12), cy = v.py + (int32_t)((int64_t(ry) * layer) >> 12);
+            int cover = (wide.at(cx, cy, 17, 41) * 5 + fine.at(cx, cy, 15, 42) * 3) / 8 - 134;
+            if (cover > 0) c = blend565(c, PAL.cloudW, cover > v.cloudSheet ? v.cloudSheet : cover);
           }
           if (landingBeam) {
             int32_t dx = gx - v.px, dy = gy - v.py;
@@ -7001,14 +7261,8 @@ static void drawSim(Strip &st, const View &v, bool photoQuality = false) {
     line(st, b.x - b.sz, b.y - flap, b.x, b.y, RGB(35, 35, 40));
     line(st, b.x + b.sz, b.y - flap, b.x, b.y, RGB(35, 35, 40));
   }
+  for (int i = 0; i < v.taxiSignCount; ++i) drawTaxiSign(st, v.taxiSigns[i]);
   for (int i = v.nworld; i < v.ntri; i++) drawPTri(st, v.tri[i]);
-  for (int i = 0; i < v.taxiSignCount; ++i) {
-    const auto &sign = v.taxiSigns[i];
-    int width = textW(sign.label, 1);
-    int x = sign.x - width / 2;
-    fillRect(st, x - 3, sign.y - 4, width + 6, 12, C_YELLOW);
-    text(st, x, sign.y - 2, sign.label, 1, C_BLACK);
-  }
   for (int i = 0; !flightDeck && !photoQuality && v.sim->cam != CAM_PHOTO && !v.replay && i < v.ntag; i++) {  // callsign above the aircraft
     const View::Tag &t = v.tag[i];
     if (t.y + 14 < st.y0 || t.y - 14 > st.y0 + STRIP) continue;
@@ -7173,8 +7427,9 @@ static void drawSim(Strip &st, const View &v, bool photoQuality = false) {
     int scale = v.instr || textW(v.hint, 2) > W - 8 ? 1 : 2;
     textO(st, (W - textW(v.hint, scale)) / 2, v.instr ? 29 : 28, v.hint, scale, C_WHITE);
   }
-  int radioY = v.instr ? 38 : 46;
-  if (s.atcT > 0 && !over && st.y0 < radioY + 11 && st.y0 + STRIP > radioY) {  // radio call
+  int radioY = v.instr ? 38 : s.talkText[0] ? 50 : 46;
+  if (s.talkText[0] && !over) drawRadio(st, s, radioY);
+  else if (s.atcT > 0 && !over && st.y0 < radioY + 11 && st.y0 + STRIP > radioY) {  // radio call
     int w = textW(s.atc, 1) + 8, x = (W - w) / 2;
     fillRect(st, x, radioY, w, 11, RGB(0, 30, 10));
     text(st, x + 4, radioY + 2, s.atc, 1, RGB(120, 255, 160));
@@ -7226,7 +7481,7 @@ static void drawSim(Strip &st, const View &v, bool photoQuality = false) {
     text(st, (W - textW(v.end3, 2)) / 2, 140, v.end3, 2, C_YELLOW);
   } else if (s.flashT > 0 && s.flash) {
     int scale = v.instr ? 2 : 3;
-    textO(st, (W - textW(s.flash, scale)) / 2, v.instr ? 77 : 52, s.flash, scale, s.flashGood ? C_GREEN : C_RED);
+    textO(st, (W - textW(s.flash, scale)) / 2, v.instr ? 77 : s.talkText[0] ? 92 : 52, s.flash, scale, s.flashGood ? C_GREEN : C_RED);
   }
   drawExtraReview(st, s);
   profHud += PROF_T() - t2;
@@ -7246,7 +7501,7 @@ static const TimePreset TIMES[] = {{"DAWN", 6.0f}, {"MORNING", 9.0f}, {"NOON", 1
 enum SetupItem : uint8_t { SET_TIME, SET_WEATHER, SET_LOCATION, SET_SEASON, SET_CLOCK, SET_LIVERY, SET_CONTROLS, SET_JOBS, SET_UNITS, SET_APPROACH, SET_START,
                            SET_BACK, SET_COUNT };
 static const char *const CTRL_NAME[6] = {"NORMAL", "GENTLE", "SHARP", "NORMAL, PITCH INV", "GENTLE, PITCH INV", "SHARP, PITCH INV"};
-enum ModeItem : uint8_t { ITEM_ROUTE, ITEM_FREEPLAY, ITEM_MISSION, ITEM_LANDING, ITEM_PUSHBACK, ITEM_EMERG, ITEM_LOG, ITEM_CONTEST, ITEM_SPOT, ITEM_REEL, ITEM_HANGAR, ITEM_BACK,
+enum ModeItem : uint8_t { ITEM_ROUTE, ITEM_FREEPLAY, ITEM_MISSION, ITEM_LANDING, ITEM_HAUL, ITEM_PUSHBACK, ITEM_EMERG, ITEM_LOG, ITEM_CONTEST, ITEM_SPOT, ITEM_REEL, ITEM_HANGAR, ITEM_BACK,
                           ITEM_COUNT };
 #define MISSION_ITEMS (MISSION_COUNT + 1)  // missions + back
 struct Menu {
@@ -7519,14 +7774,31 @@ static void drawModeMenu(Strip &s, const MenuView &v) {
   static const char *const TITLE[] = {"ROUTE", "FREEPLAY", "MISSION", "LANDING"};
   static const char *const DESC[] = {"GATES + ROUND TRIP", "4 AIRPORTS, NO RULES", "4 STAR CHALLENGES", "APPROACH PRACTICE"};
   for (int i = 0; i < 4; i++) {
-    int x = 12 + (i & 1) * 152, y = 38 + (i >> 1) * 82, w = 144, h = 76;
+    int x = 12 + (i & 1) * 152, y = 34 + (i >> 1) * 59, w = 144, h = 55;
     if (s.y0 >= y + h || s.y0 + STRIP <= y) continue;
     bool on = m.item == i;
     fillRect(s, x, y, w, h, on ? MN_CARD_ON : MN_CARD);
     outlineRect(s, x, y, w, h, on ? 2 : 1, on ? C_YELLOW : MN_EDGE);
-    drawModeIcon(s, x + 40, y + 7, i, on);
-    textC(s, x + w / 2, y + 43, TITLE[i], 2, on ? C_WHITE : MN_DIM);
-    textC(s, x + w / 2, y + 62, DESC[i], 1, on ? C_WHITE : MN_DIM);
+    drawModeIcon(s, x + 40, y + 4, i, on);
+    textC(s, x + w / 2, y + 38, TITLE[i], 2, on ? C_WHITE : MN_DIM);
+  }
+  if (m.item <= ITEM_LANDING) textC(s, W / 2, 190, DESC[m.item], 1, C_YELLOW);
+  {  // long haul: coast to coast over the sea
+    const int x = 12, y = 152, w = 296, h = 32;
+    const bool on = m.item == ITEM_HAUL;
+    if (s.y0 < y + h && s.y0 + STRIP > y) {
+      fillRect(s, x, y, w, h, on ? MN_CARD_ON : MN_CARD);
+      outlineRect(s, x, y, w, h, on ? 2 : 1, on ? C_YELLOW : MN_EDGE);
+      fillRect(s, x + 12, y + 24, 22, 3, on ? C_WHITE : MN_DIM);
+      fillRect(s, x + 34, y + 25, 44, 2, RGB(40, 110, 190));
+      fillRect(s, x + 78, y + 24, 22, 3, on ? C_WHITE : MN_DIM);
+      const uint16_t path = on ? C_YELLOW : MN_EDGE;
+      line(s, x + 22, y + 22, x + 42, y + 8, path);
+      line(s, x + 42, y + 8, x + 70, y + 8, path);
+      line(s, x + 70, y + 8, x + 90, y + 22, path);
+      textC(s, x + 198, y + 9, "LONG HAUL", 2, on ? C_WHITE : MN_DIM);
+    }
+    if (on) textC(s, W / 2, 190, "CROSS THE SEA TO ANOTHER COUNTRY, 10-15 MIN", 1, C_YELLOW);
   }
   const char *labels[] = {m.skipPushback ? "PB SKIP" : "PB AUTO", m.emergOn ? "EMERG ON" : "EMERG OFF",
                           "LOGBOOK", "VERSUS", "SPOTTING", "REEL", "HANGAR", "< BACK"};

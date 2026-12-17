@@ -602,6 +602,6 @@ static bool extraHint(const Sim &s, char *out, size_t n) {
 static bool frozenInstrument(const Sim &s, int gauge) {
   return missionIs(s, M_GAUGE) && s.extra.stage && s.extra.fault == gauge;
 }
-static float shownSpeed(const Sim &s) { return frozenInstrument(s, 0) ? s.extra.lastAirspeed : s.v; }
+static float shownSpeed(const Sim &s) { return frozenInstrument(s, 0) ? s.extra.lastAirspeed : s.longHaul ? s.v * airspeedGain(s.h) : s.v; }
 static float shownAltitude(const Sim &s) { return frozenInstrument(s, 1) ? s.extra.lastAltitude : s.h; }
 static float shownHeading(const Sim &s) { return frozenInstrument(s, 2) ? s.extra.lastHeading : s.yaw; }
