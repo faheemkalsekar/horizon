@@ -67,9 +67,19 @@ static inline uint16_t dim565(uint16_t c, int l) {  // l: 0 = black .. 256 = unc
   return RGB(r * l >> 8, g * l >> 8, b * l >> 8);
 }
 
+// Cheap blend for edges and fades. t: 0 = a .. 32 = b
+static inline uint16_t blend565(uint16_t a, uint16_t b, uint32_t t) {
+  uint32_t x = (uint16_t)(a >> 8 | a << 8), y = (uint16_t)(b >> 8 | b << 8);
+  x = (x | x << 16) & 0x07E0F81F;
+  y = (y | y << 16) & 0x07E0F81F;
+  x = (x + ((y - x) * t >> 5)) & 0x07E0F81F;
+  x |= x >> 16;
+  return (uint16_t)((x & 0xFFFF) >> 8 | x << 8);
+}
+
 // Colours of the world for the current time of day (computed once per frame).
 struct Palette {
-  uint16_t sky[10], g1, g2, field, flat, haze, asph, stripe, taxi, taxiY, cloudG, cloudW, trunk, leaf;
+  uint16_t sky[10], fine[80], g1, g2, field, flat, haze, asph, stripe, taxi, taxiY, cloudG, cloudW, trunk, leaf;
   int light;   // 0..256 overall brightness for buildings and aircraft
   float clock; // animation clock (seconds) for sprites
   bool night;  // lights on
@@ -88,7 +98,11 @@ static inline void hspan(Strip &s, int y, int x0, int x1, uint16_t c) {
   if (x0 < 0) x0 = 0;
   if (x1 > W) x1 = W;
   uint16_t *p = s.buf + y * W;
-  for (int x = x0; x < x1; x++) p[x] = c;
+  if (x0 >= x1) return;
+  if (x0 & 1) p[x0++] = c;
+  if (x1 > x0 && (x1 & 1)) p[--x1] = c;
+  uint32_t *q = (uint32_t *)(void *)(p + x0), *end = (uint32_t *)(void *)(p + x1);  // two pixels at a time
+  for (const uint32_t two = (uint32_t)c << 16 | c; q < end; q++) *q = two;
 }
 
 static inline void fillRect(Strip &s, int x, int y, int w, int h, uint16_t c) {
@@ -176,41 +190,88 @@ static void thickLine(Strip &s, float x0, float y0, float x1, float y1, int t, u
   }
 }
 
-// Filled triangle, fixed point (1/16 px), pixel centres at +0.5 as before.
-static void fillTri(Strip &s, float fx0, float fy0, float fx1, float fy1, float fx2, float fy2, uint16_t c) {
-  int32_t P[3][2] = {{fx16(fx0), fx16(fy0)}, {fx16(fx1), fx16(fy1)}, {fx16(fx2), fx16(fy2)}};
-  int32_t ymin = P[0][1], ymax = P[0][1];
-  for (int i = 1; i < 3; i++) { if (P[i][1] < ymin) ymin = P[i][1]; if (P[i][1] > ymax) ymax = P[i][1]; }
+// Filled triangle, corners in 1/16 px, pixel centres at +0.5. With smooth set, the pixels just outside the left and
+// right edges are blended by how much the triangle covers them, so silhouettes have no staircase. Pixels inside are
+// always solid, so neighbouring triangles never let the background through.
+static void fillTriI(Strip &s, const int32_t (*P)[2], uint16_t c, bool smooth) {
+  int32_t ymin = P[0][1], ymax = P[0][1], left = P[0][0], right = P[0][0];
+  for (int i = 1; i < 3; i++) {
+    if (P[i][1] < ymin) ymin = P[i][1];
+    if (P[i][1] > ymax) ymax = P[i][1];
+    if (P[i][0] < left) left = P[i][0];
+    if (P[i][0] > right) right = P[i][0];
+  }
   int32_t ya = (ymin + 7) >> 4, yb = (ymax - 8) >> 4;  // ceil(ymin - .5), floor(ymax - .5)
   if (ya < s.y0) ya = s.y0;
   if (yb > s.y0 + STRIP - 1) yb = s.y0 + STRIP - 1;
   if (ya > yb) return;
-  struct E { int32_t ylo, yhi, x0, y0; int64_t k; } e[3];  // k: x per y, 16.16
+  struct E { int32_t ylo, yhi, wide; int64_t x, step; } e[3];  // x: 1/16 px in 16.16 on this row
   int ne = 0;
   for (int i = 0; i < 3; i++) {
     const int32_t *a = P[i], *b = P[(i + 1) % 3];
     if (a[1] == b[1]) continue;
-    e[ne++] = {a[1] < b[1] ? a[1] : b[1], a[1] < b[1] ? b[1] : a[1], a[0], a[1], ((int64_t)(b[0] - a[0]) * 65536) / (b[1] - a[1])};
+    int32_t dx = b[0] - a[0], dy = b[1] - a[1];
+    int64_t k = abs(dx) < 32768 ? (int32_t)(dx * 65536) / dy : ((int64_t)dx * 65536) / dy;
+    int32_t run = k < 0 ? (int32_t)(-k >> 12) : (int32_t)(k >> 12);  // sideways run per row, 1/16 px
+    e[ne++] = {a[1] < b[1] ? a[1] : b[1], a[1] < b[1] ? b[1] : a[1], run < 16 ? 16 : run > 256 ? 256 : run,
+               (int64_t)a[0] * 65536 + (ya * 16 + 8 - a[1]) * k, k * 16};
   }
   for (int32_t y = ya; y <= yb; y++) {
-    int32_t yc = y * 16 + 8, xl = INT32_MAX, xr = INT32_MIN;
+    int32_t yc = y * 16 + 8, xl = INT32_MAX, xr = INT32_MIN, wl = 16, wr = 16;
     for (int i = 0; i < ne; i++) {
-      if (yc < e[i].ylo || yc >= e[i].yhi) continue;
-      int32_t x = e[i].x0 + (int32_t)(((int64_t)(yc - e[i].y0) * e[i].k) >> 16);
-      if (x < xl) xl = x;
-      if (x > xr) xr = x;
+      if (yc >= e[i].ylo && yc < e[i].yhi) {
+        int32_t x = (int32_t)(e[i].x >> 16);
+        if (x < xl) { xl = x; wl = e[i].wide; }
+        if (x > xr) { xr = x; wr = e[i].wide; }
+      }
+      e[i].x += e[i].step;
     }
-    if (xl <= xr) hspan(s, y, (xl + 7) >> 4, ((xr - 8) >> 4) + 1, c);
+    if (xl > xr) continue;
+    int32_t x0 = (xl + 7) >> 4, x1 = ((xr - 8) >> 4) + 1;
+    hspan(s, y, x0, x1, c);
+    if (!smooth) continue;
+    uint16_t *p = s.buf + (y - s.y0) * W;
+    if (x0 > 0 && x0 <= W) {
+      int32_t stop = (left - 8) >> 4, d = xl - (x0 * 16 - 8), drop = wl == 16 ? 0 : 512 / wl;
+      int32_t cover = 32 - d * 32 / wl;
+      for (int32_t x = x0 - 1; x >= 0 && x >= stop && cover > 1; x--, cover -= drop) {
+        if (p[x] != c) p[x] = blend565(p[x], c, cover);
+        if (!drop) break;
+      }
+    }
+    if (x1 < x0) x1 = x0;
+    if (x1 >= 0 && x1 < W) {
+      int32_t stop = (right + 8) >> 4, d = x1 * 16 + 8 - xr, drop = wr == 16 ? 0 : 512 / wr;
+      int32_t cover = 32 - d * 32 / wr;
+      for (int32_t x = x1; x < W && x <= stop && cover > 1; x++, cover -= drop) {
+        if (p[x] != c) p[x] = blend565(p[x], c, cover > 32 ? 32 : cover);
+        if (!drop) break;
+      }
+    }
   }
+}
+static void fillTri(Strip &s, float fx0, float fy0, float fx1, float fy1, float fx2, float fy2, uint16_t c) {
+  const int32_t P[3][2] = {{fx16(fx0), fx16(fy0)}, {fx16(fx1), fx16(fy1)}, {fx16(fx2), fx16(fy2)}};
+  fillTriI(s, P, c, false);
 }
 
 static void text(Strip &s, int x, int y, const char *str, int sc, uint16_t c) {
-  if (y > s.y0 + STRIP || y + 8 * sc < s.y0) return;
-  for (; *str; str++, x += 6 * sc) {
+  if (y >= s.y0 + STRIP || y + 8 * sc <= s.y0) return;
+  for (; *str && x < W; str++, x += 6 * sc) {
+    if (x + 5 * sc <= 0 || *str == ' ') continue;
     const uint8_t *g = FONT5X7 + ((uint8_t)*str & 0x7F) * 5;
-    for (int col = 0; col < 5; col++)
-      for (int row = 0; row < 8; row++)
-        if (g[col] >> row & 1) fillRect(s, x + col * sc, y + row * sc, sc, sc, c);
+    for (int row = 0; row < 8; row++) {
+      int top = y + row * sc;
+      if (top + sc <= s.y0 || top >= s.y0 + STRIP) continue;
+      int bits = 0;
+      for (int col = 0; col < 5; col++) bits |= (g[col] >> row & 1) << col;
+      for (int col = 0; bits >> col; col++) {
+        if (!(bits >> col & 1)) continue;
+        int first = col;
+        while (bits >> (col + 1) & 1) col++;
+        fillRect(s, x + first * sc, top, (col + 1 - first) * sc, sc, c);
+      }
+    }
   }
 }
 
@@ -219,6 +280,27 @@ static inline int textW(const char *str, int sc) { return (int)strlen(str) * 6 *
 // Text with a 1px dark outline so it reads over sky and ground.
 static void textO(Strip &s, int x, int y, const char *str, int sc, uint16_t c) {
   if (y > s.y0 + STRIP || y + 8 * sc + 1 < s.y0) return;
+  if (sc == 1) {  // glyph rows as bit masks: outline and letter in one pass
+    for (; *str && x < W; str++, x += 6) {
+      if (x < -6 || *str == ' ') continue;
+      const uint8_t *g = FONT5X7 + ((uint8_t)*str & 0x7F) * 5;
+      uint32_t ink[10] = {};
+      for (int col = 0; col < 5; col++)
+        for (int row = 0; row < 8; row++) ink[row + 1] |= (uint32_t)(g[col] >> row & 1) << (col + 1);
+      for (int row = 0; row < 10; row++) {
+        int yy = y - 1 + row - s.y0;
+        if ((unsigned)yy >= STRIP) continue;
+        uint32_t edge = ink[row] << 1 | ink[row] >> 1 | (row ? ink[row - 1] : 0) | (row < 9 ? ink[row + 1] : 0);
+        uint16_t *p = s.buf + yy * W + x - 1;
+        for (int col = 0; (edge | ink[row]) >> col; col++)
+          if ((unsigned)(x - 1 + col) < W) {
+            if (ink[row] >> col & 1) p[col] = c;
+            else if ((edge >> col & 1) && !(col == 0 && p[col] == c)) p[col] = C_BLACK;
+          }
+      }
+    }
+    return;
+  }
   text(s, x - 1, y, str, sc, C_BLACK);  // outline from the 4 neighbours (half the cost of 8)
   text(s, x + 1, y, str, sc, C_BLACK);
   text(s, x, y - 1, str, sc, C_BLACK);
@@ -3776,11 +3858,11 @@ struct Spr {
   float a[6];
   float r;
   int16_t ya, yb;
-  uint8_t kind;
+  uint8_t kind, seed;
 };
 #define MAX_SPR 72
 // screen-space triangle of a 3D object (aircraft, buildings) or the own aircraft's ground shadow
-struct PTri { float x[3], y[3]; int16_t ya, yb; uint16_t c; };
+struct PTri { int32_t p[3][2]; int16_t ya, yb; uint16_t c; };  // corners in 1/16 px
 #define MAX_WORLD_TRI 760
 #define MAX_TRI 980
 #define MAX_SHADOW 24
@@ -4395,6 +4477,7 @@ static void simView(const Sim &s0, View &v) {
       v.sunOn = v.sunOn && ez > 200;
     }
   }
+  for (int i = 0; i < 80; i++) PAL.fine[i] = i >= 72 ? PAL.sky[9] : mix565(PAL.sky[i / 8], PAL.sky[i / 8 + 1], i % 8 * 32);
   if (v.deck) v.hq = lroundf(fmaxf(1, eye - v.layerZ) * 64);          // the cloud top is the floor
   if (v.fog > 0) v.invH = lroundf(6.4f * (2600 - v.fog * 2550));      // in cloud: ~50 m visibility
   if (s.weather == WX_FOG && eye < 520) v.invH = lroundf(6.4f * fminf(2600, 350 + eye * 4.33f));
@@ -4628,6 +4711,13 @@ static void simView(const Sim &s0, View &v) {
   // Project a convex world polygon (<= 4 corners), clipped at the near plane, fanned into triangles.
   // Clip a polygon (camera space, 1/16 m integers) at the near plane, project it and fan it into
   // screen triangles. All integer except the final pixel coordinates.
+  // camera space to 1/16 px from the centre; nearly always fits the hardware's 32-bit divide
+  const int32_t focal16 = focal * 16, focalFits = INT32_MAX / focal16;
+  auto project = [&](int32_t a, int32_t z) -> int32_t {
+    if (abs(a) < focalFits) return focal16 * a / z;
+    int64_t far = (int64_t)focal16 * a / z;
+    return far > 1 << 28 ? 1 << 28 : far < -(1 << 28) ? -(1 << 28) : (int32_t)far;
+  };
   auto polyI = [&](const int32_t (*c)[3], int n, uint16_t col, PTri *out, int &cnt, int maxc, bool lit = false) {
     if (!lit && PAL.light < 250) col = dim565(col, PAL.light);
     const int32_t NEAR = 8;  // 0.5 m
@@ -4647,8 +4737,8 @@ static void simView(const Sim &s0, View &v) {
     if (m < 3) return;
     int32_t sx[6], sy[6], x0 = INT32_MAX, x1 = INT32_MIN, y0 = INT32_MAX, y1 = INT32_MIN;  // 1/16 px
     for (int k = 0; k < m; k++) {
-      sx[k] = CX * 16 + (int32_t)((int64_t)focal * 16 * p[k][0] / p[k][2]);
-      sy[k] = CY * 16 - (int32_t)((int64_t)focal * 16 * p[k][1] / p[k][2]);
+      sx[k] = CX * 16 + project(p[k][0], p[k][2]);
+      sy[k] = CY * 16 - project(p[k][1], p[k][2]);
       if (sx[k] < x0) x0 = sx[k];
       if (sx[k] > x1) x1 = sx[k];
       if (sy[k] < y0) y0 = sy[k];
@@ -4656,11 +4746,15 @@ static void simView(const Sim &s0, View &v) {
     }
     if (x1 < 0 || x0 > W * 16 || y1 < 0 || y0 > H * 16 || (x1 - x0 < 5 && y1 - y0 < 5)) return;
     int16_t ya = (int16_t)(y0 < -16 ? -1 : (y0 >> 4)), yb = (int16_t)(y1 > H * 16 ? H : (y1 + 15) >> 4);
-    const float k16 = 1.0f / 16;
+    for (int k = 0; k < m; k++) {  // keep the edge arithmetic in range
+      const int32_t LIMIT = 60000 * 16;
+      sx[k] = sx[k] < -LIMIT ? -LIMIT : sx[k] > LIMIT ? LIMIT : sx[k];
+      sy[k] = sy[k] < -LIMIT ? -LIMIT : sy[k] > LIMIT ? LIMIT : sy[k];
+    }
     for (int k = 1; k + 1 < m && cnt < maxc; k++) {
       PTri &q = out[cnt++];
-      q.x[0] = sx[0] * k16; q.x[1] = sx[k] * k16; q.x[2] = sx[k + 1] * k16;
-      q.y[0] = sy[0] * k16; q.y[1] = sy[k] * k16; q.y[2] = sy[k + 1] * k16;
+      const int from[3] = {0, k, k + 1};
+      for (int i = 0; i < 3; i++) { q.p[i][0] = sx[from[i]]; q.p[i][1] = sy[from[i]]; }
       q.ya = ya; q.yb = yb; q.c = col;
     }
   };
@@ -4734,8 +4828,8 @@ static void simView(const Sim &s0, View &v) {
     int16_t ya = (int16_t)fmaxf(-1, floorf(y0)), yb = (int16_t)fminf(H, ceilf(y1));
     for (int k = 1; k + 1 < m && cnt < maxc; k++) {
       PTri &t = out[cnt++];
-      t.x[0] = sx[0]; t.x[1] = sx[k]; t.x[2] = sx[k + 1];
-      t.y[0] = sy[0]; t.y[1] = sy[k]; t.y[2] = sy[k + 1];
+      const int from[3] = {0, k, k + 1};
+      for (int i = 0; i < 3; i++) { t.p[i][0] = fx16(sx[from[i]]); t.p[i][1] = fx16(sy[from[i]]); }
       t.ya = ya; t.yb = yb; t.c = col;
     }
   };
@@ -5743,6 +5837,7 @@ static void simView(const Sim &s0, View &v) {
         if (sx_ < -2 * rs || sx_ > W + 2 * rs || sy_ < -rs || sy_ > H + rs) continue;
         Spr q = {};
         q.kind = 1;
+        q.seed = hh >> 28;
         q.z = c[2];
         q.a[0] = sx_; q.a[1] = sy_;
         q.a[2] = R[2]; q.a[3] = U[2];  // world-up on screen, so the cloud row follows bank
@@ -6277,38 +6372,55 @@ static inline int32_t isqrt32(uint32_t n) {
 }
 
 // integer-only scanlines (no soft-float sqrt per row)
-static void fillCircle(Strip &s, float cx, float cy, float r, uint16_t c) {
+// Filled circle with a blended rim; soft widens the rim (clouds).
+static void fillCircle(Strip &s, float cx, float cy, float r, uint16_t c, int soft = 1) {
   int32_t icx = lroundf(cx), icy = lroundf(cy), ir = lroundf(r);
   if (ir < 1) ir = 1;
-  int32_t ya = icy - ir, yb = icy + ir;
+  const int32_t out = ir + soft, in2 = ir * ir, rim = out * out - in2;
+  int32_t ya = icy - out + 1, yb = icy + out - 1;
   if (ya < s.y0) ya = s.y0;
   if (yb > s.y0 + STRIP - 1) yb = s.y0 + STRIP - 1;
   for (int32_t y = ya; y <= yb; y++) {
-    int32_t dy = y - icy, w2 = ir * ir - dy * dy;
-    if (w2 < 0) continue;
-    int32_t w = isqrt32((uint32_t)w2);
-    hspan(s, y, icx - w, icx + w + 1, c);
+    int32_t dy2 = (y - icy) * (y - icy), w2 = in2 - dy2;
+    int32_t w = w2 < 0 ? -1 : isqrt32((uint32_t)w2);
+    if (w >= 0) hspan(s, y, icx - w, icx + w + 1, c);
+    uint16_t *p = s.buf + (y - s.y0) * W;
+    for (int32_t dx = w + 1;; dx++) {
+      int32_t beyond = dx * dx + dy2 - in2;
+      if (beyond >= rim) break;
+      int cover = 32 - beyond * 32 / rim;
+      if ((unsigned)(icx - dx) < W) p[icx - dx] = blend565(p[icx - dx], c, cover);
+      if (dx && (unsigned)(icx + dx) < W) p[icx + dx] = blend565(p[icx + dx], c, cover);
+    }
   }
 }
 
 static void drawSprite(Strip &st, const Spr &q) {
   if (q.yb < st.y0 || q.ya >= st.y0 + STRIP) return;
   if (q.kind == 1) {  // cloud: grey underside + white puffs along the (banked) horizontal
-    const uint16_t CG = PAL.cloudG, CW = PAL.cloudW;
+    // distant clouds sink into the haze
+    const int far = q.z < 800 ? 0 : q.z > 4400 ? 18 : (int)(q.z - 800) / 200;
+    const uint16_t CG = blend565(PAL.cloudG, PAL.sky[1], far), CW = blend565(PAL.cloudW, PAL.sky[1], far),
+                   CM = blend565(CG, CW, 18);
     float r = q.r, hx = q.a[3], hy = q.a[2];  // screen "right" = (U.z, R.z) rotated
     float rx = hx, ry = hy;                    // unit-ish horizontal direction on screen
     float n = hypotf(rx, ry);
     if (n < 1e-3f) { rx = 1; ry = 0; } else { rx /= n; ry /= n; }
-    float dx = -ry * r * 0.25f, dy = rx * r * 0.25f;  // "down" on screen
     // screen right = (rx, ry') with screen y pointing down
     float sx = rx, sy = ry;
-    if (r < 7) { fillCircle(st, q.a[0], q.a[1], r * 1.2f, CW); return; }  // far: a single puff
-    fillCircle(st, q.a[0] - sx * r * 0.9f + dx * 1.4f, q.a[1] - sy * r * 0.9f + dy * 1.4f, r * 0.7f, CG);
-    fillCircle(st, q.a[0] + sx * r * 0.9f + dx * 1.4f, q.a[1] + sy * r * 0.9f + dy * 1.4f, r * 0.75f, CG);
-    fillCircle(st, q.a[0] + dx, q.a[1] + dy, r, CG);
-    fillCircle(st, q.a[0] - sx * r * 0.9f + dx * 0.6f, q.a[1] - sy * r * 0.9f + dy * 0.6f, r * 0.62f, CW);
-    fillCircle(st, q.a[0] + sx * r * 0.9f + dx * 0.6f, q.a[1] + sy * r * 0.9f + dy * 0.6f, r * 0.68f, CW);
-    fillCircle(st, q.a[0], q.a[1], r * 0.92f, CW);
+    if (r < 7) { fillCircle(st, q.a[0], q.a[1], r * 0.9f, CW); fillCircle(st, q.a[0] + rx * r * 0.9f, q.a[1] + ry * r * 0.9f, r * 0.6f, CM); return; }  // far: a single puff
+    const int soft = 1 + (r < 80 ? (int)r : 80) / 14;
+    // lumps along the cloud, across it (down positive) and their size: shaded base, body, sunlit tops
+    static constexpr float LUMP[][4] = {{-0.95f, 0.32f, 0.62f, 0}, {0.95f, 0.34f, 0.66f, 0}, {0, 0.26f, 0.95f, 0}, {1.5f, 0.42f, 0.34f, 0},
+                                        {-0.95f, 0.12f, 0.6f, 1},  {1, 0.14f, 0.62f, 1},    {0.1f, 0.02f, 0.92f, 1},
+                                        {-0.78f, -0.06f, 0.44f, 2}, {0.82f, -0.04f, 0.46f, 2}, {-0.12f, -0.16f, 0.74f, 2}, {0.42f, -0.5f, 0.42f, 2}};
+    const bool flip = q.seed & 1;
+    for (const auto &l : LUMP) {
+      float along = (flip ? -l[0] : l[0]) * r, down = l[1] * r;
+      float x = q.a[0] + sx * along - sy * down, y = q.a[1] + sy * along + sx * down, size = l[2] * r;
+      if (y + size + soft < st.y0 || y - size - soft >= st.y0 + STRIP) continue;
+      fillCircle(st, x, y, size, l[3] == 0 ? CG : l[3] == 1 ? CM : CW, soft);
+    }
   } else if (q.kind == 5) {  // fire: flickering flames
     float x = q.a[0], y = q.a[1], r = q.r, t = PAL.clock;
     for (int k = 0; k < 3; k++) {
@@ -6524,7 +6636,7 @@ static void drawMinimap(Strip &st, const View &v, int MX = W - 86, int MY = H - 
 
 static inline void drawPTri(Strip &st, const PTri &q) {
   if (q.yb < st.y0 || q.ya >= st.y0 + STRIP) return;
-  fillTri(st, q.x[0], q.y[0], q.x[1], q.y[1], q.x[2], q.y[2], q.c);
+  fillTriI(st, q.p, q.c, true);
 }
 
 // Where to go next: the gate, the mission target or the runway. Returns its kind, or null in open freeplay.
@@ -6615,23 +6727,24 @@ static void drawSim(Strip &st, const View &v, bool photoQuality = false) {
   // world colours for the time of day (PAL is set by simView)
   const uint16_t G1 = PAL.g1, G2 = PAL.g2, FIELD = PAL.field, FLAT = PAL.flat, HAZE = PAL.haze, ASPH = PAL.asph,
                  STRIPE = PAL.stripe, TAXI = PAL.taxi, TAXI_Y = PAL.taxiY;
-  const uint16_t *SKY = PAL.sky;
+  const uint16_t *SKY = PAL.fine;
   const bool city = v.sim->location == LOC_CITY;
   const bool historic = missionIs(*v.sim, M_HISTORY) && v.sim->extra.stage;
   const bool landingBeam = v.sim->deckLights && PAL.night && v.sim->h < 180;
   // Fade distant terrain into the sky colour at the visibility limit.
   const uint16_t BAYW = mix565(PAL.sky[4], LOCATIONS[v.sim->location].water, 150);
   const int32_t invF = v.invH < 6.4f * 1500 ? v.invH * 35 / 100 : v.invH * 60 / 100, fadeSpan = v.invH - invF;
-  constexpr int FADE_STEPS = 16;
+  const int32_t fadeScale = fadeSpan > 0 ? (32 << 16) / fadeSpan : 0;
   // concrete apron with darker weathered slabs, and the service road round it
   const uint16_t CONCRETE = dim565(RGB(172, 163, 147), PAL.light), SLAB = dim565(RGB(157, 148, 132), PAL.light),
                  ROAD = dim565(RGB(108, 104, 98), PAL.light);
-  constexpr int FADED = 12;
-  const uint16_t FB[FADED] = {G1, G2, FIELD, FLAT, ASPH, STRIPE, TAXI, TAXI_Y, PAL.cloudW, CONCRETE, SLAB, ROAD};
-  uint16_t FD[FADE_STEPS + 1][FADED];
-  if (fadeSpan > 0)
-    for (int l = 0; l <= FADE_STEPS; l++)
-      for (int k = 0; k < FADED; k++) FD[l][k] = mix565(FB[k], HAZE, l * 256 / FADE_STEPS);
+  // countryside: a patchwork of 128 m fields in related greens, each with a faint 32 m texture so speed still reads
+  uint16_t FARM[16];
+  for (int i = 0; i < 8; i++) {
+    const uint16_t tone = i == 7 ? blend565(FLAT, FIELD, 22) : i == 6 ? blend565(G1, FIELD, 9) : blend565(G1, G2, 4 + i * 5);
+    FARM[i * 2] = tone;
+    FARM[i * 2 + 1] = blend565(tone, i & 1 ? G1 : G2, 8);
+  }
   constexpr int32_t CHW = CONN_HW * 64;
   const int32_t f = v.focal;
   const int32_t RW = (int32_t)(RWY_HW * 64), RL = (int32_t)(RWY_LEN * 64), R2C = (int32_t)(RWY2_X * 64);
@@ -6651,12 +6764,13 @@ static void drawSim(Strip &st, const View &v, bool photoQuality = false) {
     uint16_t *p = st.buf + row * W;
     const int step = photoQuality ? 1 : 2;
     const int32_t sx = step * v.R[0], sy = step * v.R[1], sz = step * v.R[2];
+    uint16_t last = 0;
     for (int x = 0; x < W; x += step, rx += sx, ry += sy, rz += sz) {
       uint16_t c;
       int32_t invp = 0;  // ground distance measure of this pixel (0 = sky)
       if (rz >= 0) {
-        int b = rz >> 11;
-        c = SKY[b > 9 ? 9 : b];
+        int b = rz >> 8;
+        c = SKY[b > 79 ? 79 : b];
       } else {
         int32_t inv = (v.hq << 12) / -rz;
         invp = inv;
@@ -6666,7 +6780,7 @@ static void drawSim(Strip &st, const View &v, bool photoQuality = false) {
           int32_t gy = v.py + (int32_t)((int64_t(ry) * inv) >> 12);
           if (v.deck) {  // above the overcast: soft white cloud deck
             c = PAL.cloudW;  (void)gx; (void)gy;
-            p[x] = c;
+            p[x] = last = c;
             if (step == 2) p[x + 1] = c;
             continue;
           }
@@ -6765,8 +6879,7 @@ static void drawSim(Strip &st, const View &v, bool photoQuality = false) {
             const int64_t A2 = (int64_t)(BAY_R * BAY_R), B2 = (int64_t)(BAY_R * 0.8f * BAY_R * 0.8f);
             bool island = v.island && dx > -260 && dx < ISLAND_EAST && dy > -1080 && dy < 1080;
             if (!island && dx * dx * B2 + dy * dy * A2 < A2 * B2) c = BAYW;
-            else if (inv > v.invA) c = FLAT;
-            else c = (((gx >> 11) + (gy >> 11)) & 1) ? G1 : G2;
+            else c = FLAT;
           } else if (cityAirport) {
             c = FLAT;
           } else if (city && inv < 6.4f * 4200) {
@@ -6778,12 +6891,13 @@ static void drawSim(Strip &st, const View &v, bool photoQuality = false) {
             if (localX < STREET || localY < STREET || localX > MASK - STREET || localY > MASK - STREET) c = ASPH;
             else if (cityPark(blockX, blockY)) c = FIELD;
             else c = ((blockX + blockY) & 1) ? G1 : G2;
-          } else if (inv > v.invA) {
+          } else if (inv > v.invA * 2) {
             c = FLAT;
           } else {
-            int32_t tx = gx >> 11, ty = gy >> 11;  // 32 m tiles
-            if ((((tx * 7) ^ (ty * 13)) & 15) == 0) c = FIELD;  // (no division per pixel)
-            else c = ((tx + ty) & 1) ? G1 : G2;
+            int32_t ty = gy >> 13;
+            int32_t tx = (gx + ty * 5003) >> 13;  // every row of fields is shifted, so they don't line up in a grid
+            uint32_t h = (uint32_t)(tx * 0x9E37) ^ (uint32_t)(ty * 0x79B9);
+            c = FARM[((h >> 7 ^ h >> 3) & 7) * 2 + (inv < v.invA ? ((gx >> 11) + (gy >> 11)) & 1 : 0)];
           }
           if (landingBeam) {
             int32_t dx = gx - v.px, dy = gy - v.py;
@@ -6799,13 +6913,11 @@ static void drawSim(Strip &st, const View &v, bool photoQuality = false) {
         }
       }
       if (invp && invp <= v.invA * 2) simple = false;  // near, detailed ground: keep every row
-      if (invp > invF && invp <= v.invH && c != HAZE) {
-        int fl = ((invp - invF) * FADE_STEPS + fadeSpan / 2) / fadeSpan;
-        for (int k = 0; k < FADED; k++)
-          if (c == FB[k]) { c = FD[fl][k]; break; }
-      }
-      p[x] = c;
-      if (step == 2) p[x + 1] = c;
+      if (invp > invF && invp <= v.invH) c = blend565(c, HAZE, (invp - invF) * fadeScale >> 16);
+      if (step == 1) { p[x] = c; continue; }
+      // the pixel between two samples is their average: edges soften instead of turning into 2-pixel blocks
+      if (x) p[x - 1] = c == last ? c : blend565(last, c, 16);
+      p[x] = p[x + 1] = last = c;
     }
     prevSimple = simple;
   }
@@ -7201,10 +7313,10 @@ static void menuView(const Menu &m, MenuView &v) {
       int ids[3] = {0, j, j + 1};
       float low = H, high = 0;
       for (int k = 0; k < 3; ++k) {
-        t.x[k] = x[ids[k]];
-        t.y[k] = y[ids[k]];
-        low = fminf(low, t.y[k]);
-        high = fmaxf(high, t.y[k]);
+        t.p[k][0] = fx16(x[ids[k]]);
+        t.p[k][1] = fx16(y[ids[k]]);
+        low = fminf(low, y[ids[k]]);
+        high = fmaxf(high, y[ids[k]]);
       }
       t.ya = floorf(low);
       t.yb = ceilf(high);
@@ -7256,8 +7368,8 @@ static void menuView(const Menu &m, MenuView &v) {
     }
     for (int t = 1; t + 1 < f.n; t++) {
       PTri &p = v.tri[v.ntri++];
-      p.x[0] = sx[0]; p.x[1] = sx[t]; p.x[2] = sx[t + 1];
-      p.y[0] = sy[0]; p.y[1] = sy[t]; p.y[2] = sy[t + 1];
+      const int from[3] = {0, t, t + 1};
+      for (int i = 0; i < 3; i++) { p.p[i][0] = fx16(sx[from[i]]); p.p[i][1] = fx16(sy[from[i]]); }
       p.ya = (int16_t)floorf(y0); p.yb = (int16_t)ceilf(y1);
       p.c = col[ord[i]];
     }
@@ -7337,7 +7449,7 @@ static void drawPlaneMenu(Strip &s, const MenuView &v) {
   for (int i = 0; i < v.ntri; i++) {
     const PTri &q = v.tri[i];
     if (q.yb < s.y0 || q.ya >= s.y0 + STRIP) continue;
-    fillTri(s, q.x[0], q.y[0], q.x[1], q.y[1], q.x[2], q.y[2], q.c);
+    fillTriI(s, q.p, q.c, true);
   }
   // which one of how many
   if (s.y0 <= 166 && s.y0 + STRIP > 160) {
