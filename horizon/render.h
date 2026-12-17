@@ -4742,7 +4742,7 @@ static void simView(const Sim &s0, View &v) {
   // Airliner at (px, py, pz) with body axes MF/MR/MU: vertices go straight to camera space once,
   // hidden hull faces are culled, the rest drawn far to near.
   auto model = [&](float px, float py, float pz, const float *MF, const float *MR, const float *MU, PTri *out,
-                   int &cnt, int maxc, bool shadow, uint8_t id, uint8_t livery = 0, bool ghost = false, float gearF = 0, int lodPixels = 22) {
+                   int &cnt, int maxc, bool shadow, uint8_t id, uint8_t livery = 0, bool ghost = false, float gearF = 0, bool scenery = false) {
     const AircraftMesh &mesh = aircraftMesh(id);
     const Plane &shape = PLANES[id];
     const float scale[] = {shape.length, shape.span, shape.height};
@@ -4769,7 +4769,7 @@ static void simView(const Sim &s0, View &v) {
       for (int j = 0; j < 3; j++) Kq[i][j] = (int32_t)lroundf(K[i][j] * 1024);
     (void)o;
     // far away (under ~22 px across, more for parked scenery): hull, wings and tail only - no engines, no windows
-    bool lod = o16[2] > 0 && focal * 18 * 16 * fmaxf(shape.length, shape.span) < o16[2] * lodPixels;
+    bool lod = o16[2] > 0 && focal * 18 * 16 * fmaxf(shape.length, shape.span) < o16[2] * (scenery ? 48 : 22);
     int nVerts = lod ? mesh.coreVertices : mesh.verticesUsed, nFaces = lod ? mesh.coreFaces : mesh.facesUsed;
     static int32_t cv[MAXV][3];
     for (int k = 0; k < nVerts; k++) {
@@ -4846,7 +4846,7 @@ static void simView(const Sim &s0, View &v) {
         poly(w, 4, RGB(60, 62, 70), out, cnt, maxc);
       }
     }
-    if (PAL.night) {  // navigation lights: red left wingtip, green right, white tail, white strobe
+    if (!scenery && PAL.night) {  // navigation lights: red left wingtip, green right, white tail, white strobe
       const Plane &pl = PLANES[id];
       bool strobe = fmodf(s.tod * DAY_LEN + px * 0.01f, 1.2f) < 0.1f;
       float span = id == TWINJET ? 18.25f : id == GLIDER ? 9 : id == HELICOPTER ? 1.3f : 17;
@@ -5351,7 +5351,7 @@ static void simView(const Sim &s0, View &v) {
         float wallX = x + 43 * f[0] - 14 * r[0], wallY = y + 43 * f[1] - 14 * r[1];
         bool bridgeFirst = hypotf(doorX - ex, doorY - ey) > sqrtf(ob[i].d);
         if (bridgeFirst) jetBridge(wallX, wallY, doorX, doorY);
-        model(x, y, 0, f, r, u, v.tri, v.ntri, MAX_WORLD_TRI, false, TWINJET, ob[i].idx % 3, false, ob[i].d < 150 * 150, 48);
+        model(x, y, 0, f, r, u, v.tri, v.ntri, MAX_WORLD_TRI, false, TWINJET, ob[i].idx % 3, false, ob[i].d < 150 * 150, true);
         if (!bridgeFirst) jetBridge(wallX, wallY, doorX, doorY);
       } else if (ob[i].kind == 13) {
         const JetBridge &bridge = JET_BRIDGES[ob[i].idx];
@@ -6527,6 +6527,29 @@ static inline void drawPTri(Strip &st, const PTri &q) {
   fillTri(st, q.x[0], q.y[0], q.x[1], q.y[1], q.x[2], q.y[2], q.c);
 }
 
+// Where to go next: the gate, the mission target or the runway. Returns its kind, or null in open freeplay.
+static const char *navTarget(const Sim &s, float &x, float &y) {
+  float z;
+  if (s.gate < NG) {
+    x = s.g[s.gate].x;
+    y = s.g[s.gate].y;
+    return "GATE";
+  }
+  if (missionTarget(s, x, y, z)) return "TARGET";
+  int dir;
+  legDest(s, x, y, dir);
+  return s.mode == FREEPLAY && s.jobTo < 0 ? nullptr : "RWY";
+}
+static bool navLine(const Sim &s, char *line, size_t size) {
+  float x, y;
+  const char *kind = navTarget(s, x, y);
+  if (!kind) return false;
+  float dx = x - s.x, dy = y - s.y;
+  snprintf(line, size, "%s %03d  %.1f %s", kind, (360 + (int)lroundf(atan2f(dx, dy) * RAD)) % 360,
+           hypotf(dx, dy) / (s.units ? 1852 : 1000), s.units ? "NM" : "KM");
+  return true;
+}
+
 #include "deck-systems.h"
 #include "cockpit-787.h"
 #include "cockpits.h"
@@ -6580,7 +6603,9 @@ static void drawSim(Strip &st, const View &v, bool photoQuality = false) {
   const bool flightDeck = v.sim->cam == CAM_COCKPIT &&
                           !v.replay && !v.sim->spotting &&
                           v.sim->phase != P_CRASHED && v.sim->phase != P_PARKED;
-  if (!photoQuality && flightDeck && st.y0 >= deckPanelTop(v.sim->plane) && !v.arrowRed && v.sim->mode != MISSION) {
+  // the 787 has its head-up display: there the arrow only shows in missions or when you leave the corridor
+  const bool deckArrow = v.arrow && (v.arrowRed || v.sim->plane != TWINJET || v.sim->mode == MISSION);
+  if (!photoQuality && flightDeck && st.y0 >= deckPanelTop(v.sim->plane) && !deckArrow && v.sim->mode != MISSION) {
     unsigned long start = PROF_T();
     drawFlightDeck(st, v);
     profHud += PROF_T() - start;
@@ -7010,7 +7035,7 @@ static void drawSim(Strip &st, const View &v, bool photoQuality = false) {
   }
   if (v.external && s.camLocked)
     textO(st, 6, H - 16, "VIEW LOCKED", 1, C_WHITE);
-  if (v.arrow && (!flightDeck || v.arrowRed)) {
+  if (flightDeck ? deckArrow : v.arrow) {
     float bx = CX + v.ax * 96, by = CY + v.ay * 96, nx = -v.ay * 9, ny = v.ax * 9;
     fillTri(st, bx + v.ax * 16, by + v.ay * 16, bx + nx, by + ny, bx - nx, by - ny, v.arrowRed ? C_RED : C_YELLOW);
   }
@@ -7054,26 +7079,8 @@ static void drawSim(Strip &st, const View &v, bool photoQuality = false) {
     }
   }
   if (!flightDeck && s.navReadout && s.phase == P_AIR && st.y0 + STRIP > 158 && st.y0 < 177) {
-    float x, y, z;
-    bool target = true;
-    const char *kind = "RWY";
-    if (s.gate < NG) {
-      x = s.g[s.gate].x; y = s.g[s.gate].y; kind = "GATE";
-    } else if (missionTarget(s, x, y, z)) {
-      kind = "TARGET";
-    } else if (s.mode == FREEPLAY && s.jobTo < 0) {
-      target = false;
-    } else {
-      int dir;
-      legDest(s, x, y, dir);
-    }
-    if (target) {
-      float dx = x - s.x, dy = y - s.y;
-      int heading = (360 + (int)lroundf(atan2f(dx, dy) * RAD)) % 360;
-      float distance = hypotf(dx, dy);
-      char line[27];
-      snprintf(line, sizeof line, "%s %03d  %.1f %s", kind, heading,
-               distance / (s.units ? 1852 : 1000), s.units ? "NM" : "KM");
+    char line[27];
+    if (navLine(s, line, sizeof line)) {
       fillRect(st, 4, 159, textW(line, 1) + 8, 12, C_BLACK);
       text(st, 8, 162, line, 1, RGB(140, 255, 190));
     }

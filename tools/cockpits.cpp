@@ -33,10 +33,11 @@ struct Sheet {
   }
 };
 
-static void start(int plane, FlightMode mode, uint8_t weather = WX_CLEAR) {
+static void start(int plane, FlightMode mode, uint8_t weather = WX_CLEAR, uint8_t mission = 0) {
   memset(&sim, 0, sizeof sim);
   sim.plane = plane;
   sim.mode = mode;
+  sim.mission = mission;
   sim.rng = sim.seed = 1234;
   sim.clockStop = true;
   sim.tod = 0.45f;
@@ -86,4 +87,19 @@ int main() {
     snprintf(file, sizeof file, "deck_%s.bmp", names[scene]);
     sheet.save(file);
   }
+  // guidance: the route's gates, and a mission target for the helicopter, seaplane and glider
+  Sheet sheet(2, 4);
+  for (int plane = 0; plane < PLANE_COUNT; ++plane) {
+    uint8_t mission = plane == HELICOPTER ? M_RESCUE : plane == SEAPLANE ? M_FIRE : M_THERMAL;
+    start(plane, plane >= SEAPLANE ? MISSION : ROUTE, WX_CLEAR, mission);
+    if (plane < SEAPLANE) {
+      sim.phase = P_AIR;
+      sim.x = sim.airports[0].x + 200; sim.y = sim.airports[0].y + 2300; sim.h = 120;
+      sim.yaw = 0.9f; sim.v = PLANES[plane].cruise;
+    }
+    sim.phase = P_AIR;
+    sim.h = fmaxf(sim.h, 60);
+    sheet.add(plane);
+  }
+  sheet.save("deck_guidance.bmp");
 }

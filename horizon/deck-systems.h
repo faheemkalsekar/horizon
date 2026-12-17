@@ -138,5 +138,10 @@ static void deckComputer(Strip &st, const View &v, int x0, int y0, uint16_t colo
       snprintf(info, sizeof info, "RW%s %.1fKM %d:%02d TOD %.1fKM", dir > 0 ? "36" : "18",
                distance / 1000, eta / 60, eta % 60, descent / 1000.0f);
     text(st, x0 - textW(info, 1) / 2, y0, info, 1, color);
-  } else if (v.gate[0]) text(st, x0 - 16 - textW(v.gate, 1) / 2, y0, v.gate, 1, C_WHITE);
+    return;
+  }
+  // No runway chosen: the way to the next gate, target or runway
+  char line[27];
+  if (s.phase == P_AIR && navLine(s, line, sizeof line)) text(st, x0 - textW(line, 1) / 2, y0, line, 1, color);
+  else if (v.gate[0]) text(st, x0 - 16 - textW(v.gate, 1) / 2, y0, v.gate, 1, C_WHITE);
 }

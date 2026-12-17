@@ -22,7 +22,7 @@ static void view(const char *name) {
   if (v.ngrp > peakGroups) peakGroups = v.ngrp;
   if (!name) return;
   for (int y0 = 0; y0 < H; y0 += STRIP) { Strip s{fb + y0 * W, y0}; drawSim(s, v, true); }
-  printf("%-14s triangles %d, groups %d\n", name, v.nworld, v.ngrp);
+  printf("%-14s triangles %d, groups %d, lights %d of 40\n", name, v.nworld, v.ngrp, v.nnav);
   char file[40];
   snprintf(file, sizeof file, "air_%s.bmp", name);
   uint8_t head[54] = {'B', 'M'};

@@ -44,12 +44,24 @@ struct DeckKit {
     fillCircle(st, x, y, r + 2, RGB(88, 91, 92));
     fillCircle(st, x, y, r, RGB(11, 13, 15));
   }
+  // Sine in whole degrees from a table: the dials need hundreds per frame and the chip has no FPU.
+  static float sine(int degrees) {
+    static float quarter[91];
+    if (!quarter[90]) for (int i = 0; i <= 90; ++i) quarter[i] = sinf(i * DEG);
+    degrees %= 360;
+    if (degrees < 0) degrees += 360;
+    int half = degrees % 180;
+    float value = quarter[half > 90 ? 180 - half : half];
+    return degrees < 180 ? value : -value;
+  }
   void mark(int x, int y, int r0, int r1, float degrees, uint16_t color) const {
-    float dx = sinf(degrees * DEG), dy = -cosf(degrees * DEG);
+    int whole = lroundf(degrees);
+    float dx = sine(whole), dy = -sine(whole + 90);
     line(st, x + r0 * dx, y + r0 * dy, x + r1 * dx, y + r1 * dy, color);
   }
   void hand(int x, int y, int r, float degrees, uint16_t color, int width = 2) const {
-    float dx = sinf(degrees * DEG), dy = -cosf(degrees * DEG);
+    int whole = lroundf(degrees);
+    float dx = sine(whole), dy = -sine(whole + 90);
     thickLine(st, x - 3 * dx, y - 3 * dy, x + r * dx, y + r * dy, width, color);
     fillCircle(st, x, y, 2, RGB(150, 153, 154));
   }
@@ -112,7 +124,7 @@ struct DeckKit {
     line(st, x + dx, y - r + 3, x + dx, y + r - 3, magenta);
     line(st, x - r + 3, y + dy, x + r - 3, y + dy, magenta);
   }
-  // Compass card with a pointer to the runway in the flight computer, or your destination.
+  // Compass card with a pointer to the runway in the flight computer, or the next gate, target or runway.
   void compass(int x, int y, int r) const {
     if (!seen(y - r - 2, y + r + 3)) return;
     face(x, y, r);
@@ -127,7 +139,7 @@ struct DeckKit {
     float tx, ty;
     int dir;
     if (s.deckRunway) deckThreshold(s, tx, ty, dir);
-    else legDest(s, tx, ty, dir);
+    else navTarget(s, tx, ty);
     float bearing = atan2f(tx - s.x, ty - s.y) * RAD - heading;
     mark(x, y, -r + 8, r - 6, bearing, RGB(255, 92, 218));
     fillTri(st, x, y - 3, x - 3, y + 3, x + 3, y + 3, C_WHITE);
@@ -491,7 +503,14 @@ static void drawAw139Deck(const DeckKit &k) {
   k.quad(left - 6, 166, 84, 153, 300, 153, W, 164, dark);
   fillRect(st, left, 163, W - left, 4, dark);
   line(st, 84, 153, 300, 153, edge);
+  k.lamps(80, 155);
   k.modeWindow(118, 155, 126);
+  if (k.seen(155, 167)) {
+    char fuel[12];
+    snprintf(fuel, sizeof fuel, "FUEL %d%%", (int)(fmaxf(0, s.fuel) * 100));
+    fillRect(st, 252, 155, 58, 12, RGB(7, 13, 18));
+    k.centre(281, 158, fuel, s.fuel < 0.15f ? C_YELLOW : C_WHITE);
+  }
   k.screen(70, 173, 80, 51, dark);
   k.pfd(70, 173, 80, 51);
   k.screen(158, 173, 52, 51, dark);
