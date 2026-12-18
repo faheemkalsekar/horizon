@@ -1260,6 +1260,40 @@ static void startPushback(Sim &s, int ap, float tyaw) {
   }
 }
 
+// Pause menu: jump past the taxi. Out to the runway, lined up and cleared, or in to the stand and parked.
+static bool canSkipTaxi(const Sim &s) {
+  if (s.replay || s.onStrip || s.onWater) return false;
+  return (s.phase == P_PUSHBACK && s.plane != GLIDER) || s.phase == P_TAXI || s.phase == P_PARKING ||
+         (s.phase == P_ROLLOUT && s.v < 30);
+}
+static bool skipTaxi(Sim &s) {
+  if (!canSkipTaxi(s)) return false;
+  s.v = s.vs = s.h = s.pitch = s.bank = 0;
+  if (s.phase == P_PUSHBACK) {
+    float ox, oy;
+    airportOrigin(s, s.ap, ox, oy);
+    const bool north = fabsf(wrapPi(s.tyaw)) < 1.6f;
+    s.x = ox;
+    s.y = oy + (north ? 30 : RWY_LEN - 30);
+    s.yaw = s.tyaw;
+    s.phase = P_TAKEOFF;
+    if (radioTalks(s)) {
+      radioClear(s);
+      s.talk = TALK_TAKEOFF;
+      radioSay(s, CALL_TAKEOFF);
+    } else atcSay(s, "TOWER: RWY %s CLEARED FOR TAKEOFF", rwyName(s.tyaw));
+    return true;
+  }
+  float px, py;  // just short of the stop line: the next step parks, refuels and scores as usual
+  parkPoint(s, s.ap, px, py);
+  s.x = px - 0.1f;
+  s.y = py;
+  s.yaw = (float)M_PI / 2;
+  s.phase = P_PARKING;
+  radioClear(s);
+  return true;
+}
+
 static void clearLeg(Sim &s) {
   s.incident = nullptr;
   s.handlingPenalty = 0;

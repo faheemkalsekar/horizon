@@ -287,7 +287,7 @@ static uint32_t storedClock;
 
 
 
-enum PauseItem : uint8_t { PAUSE_RESUME, PAUSE_SENS, PAUSE_DEAD, PAUSE_POWER, PAUSE_AP, PAUSE_COACH, PAUSE_MAP, PAUSE_NAV, PAUSE_LEVEL, PAUSE_TRIM, PAUSE_TOOLS, PAUSE_DEBRIEF, PAUSE_EXIT, PAUSE_COUNT };
+enum PauseItem : uint8_t { PAUSE_RESUME, PAUSE_SKIP_TAXI, PAUSE_SENS, PAUSE_DEAD, PAUSE_POWER, PAUSE_AP, PAUSE_COACH, PAUSE_MAP, PAUSE_NAV, PAUSE_LEVEL, PAUSE_TRIM, PAUSE_TOOLS, PAUSE_DEBRIEF, PAUSE_EXIT, PAUSE_COUNT };
 static uint8_t pauseItem, deadZone;
 static constexpr float DEAD_DEGREES[] = {0, 2, 4, 6};
 struct LandingContest {
@@ -1280,19 +1280,19 @@ static void drawPause(Strip &s, float hold) {
   menuHeader(s, "FLIGHT PAUSED", "", nullptr);
   char degrees[10];
   snprintf(degrees, sizeof degrees, "%d DEG", (int)DEAD_DEGREES[deadZone]);
-  const char *labels[] = {"RESUME", "TILT SENSITIVITY", "DEAD ZONE", "POWER AND BRAKES", "AUTOPILOT",
+  const char *labels[] = {"RESUME", "SKIP TAXI", "TILT SENSITIVITY", "DEAD ZONE", "POWER AND BRAKES", "AUTOPILOT",
                           "APPROACH COACH", "MAP VIEW", "NAV READOUT", "SET LEVEL", "PITCH TRIM", "FLIGHT TOOLS", "LANDING DEBRIEF", "EXIT TO HORIZON"};
-  const char *values[] = {"", CTRL_NAME[menu.ctrl], degrees, sim.manualPower ? "MANUAL" : "AUTO",
+  const char *values[] = {"", canSkipTaxi(sim) ? (sim.phase == P_PUSHBACK ? "TO RUNWAY" : "TO STAND") : "ON THE GROUND", CTRL_NAME[menu.ctrl], degrees, sim.manualPower ? "MANUAL" : "AUTO",
                           sim.apEnabled ? "AUTO HOLD" : "OFF", approachCoach ? "ON" : "OFF",
                           mapMode == 1 ? "LOCAL 5 KM" : mapMode == 2 ? "OFF" : "FULL MAP",
                           navReadout ? "ON" : "OFF", "KEEP STILL", trimActive ? "CLEAR" : sim.phase == P_AIR && sim.plane != HELICOPTER ? "SET AT CURRENT TILT" : "SET IN FLIGHT", "", approachReady ? "VIEW" : "NO DATA", ""};
   for (int i = 0; i < PAUSE_COUNT; i++) {
-    int y = 32 + i * 14;
+    int y = 31 + i * 13;
     bool on = pauseItem == i;
-    fillRect(s, 12, y, W - 24, 13, on ? MN_CARD_ON : MN_CARD);
-    outlineRect(s, 12, y, W - 24, 13, on ? 2 : 1, on ? C_YELLOW : MN_EDGE);
-    text(s, 20, y + 5, labels[i], 1, on ? C_WHITE : MN_DIM);
-    text(s, W - 20 - textW(values[i], 1), y + 5, values[i], 1, on ? C_YELLOW : MN_DIM);
+    fillRect(s, 12, y, W - 24, 12, on ? MN_CARD_ON : MN_CARD);
+    outlineRect(s, 12, y, W - 24, 12, on ? 2 : 1, on ? C_YELLOW : MN_EDGE);
+    text(s, 20, y + 3, labels[i], 1, on ? C_WHITE : MN_DIM);
+    text(s, W - 20 - textW(values[i], 1), y + 3, values[i], 1, on ? C_YELLOW : MN_DIM);
   }
   menuFooter(s, hold, (pauseItem >= PAUSE_SENS && pauseItem <= PAUSE_NAV) ? "CHANGE" : "SELECT");
 }
@@ -1578,6 +1578,7 @@ static void bootAction(bool hold) {
       if (!hold) { pauseItem = (pauseItem + 1) % PAUSE_COUNT; break; }
       switch (pauseItem) {
         case PAUSE_RESUME: screen = FLIGHT; break;
+        case PAUSE_SKIP_TAXI: if (!contest.active && skipTaxi(sim)) screen = FLIGHT; break;
         case PAUSE_SENS: menu.ctrl = (menu.ctrl + 1) % 6; prefs.putUChar("ctrl", menu.ctrl); break;
         case PAUSE_DEAD: deadZone = (deadZone + 1) % (sizeof DEAD_DEGREES / sizeof DEAD_DEGREES[0]);
                          prefs.putUChar("dead", deadZone); break;
