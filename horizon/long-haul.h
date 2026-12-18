@@ -230,7 +230,7 @@ static float haulLevel(uint8_t plane) {
 static float haulDistance(uint8_t plane) {
   const float top = haulLevel(plane), v = PLANES[plane].cruise, mean = airspeedGain(top / 2);
   float climb = top / HAUL_CLIMB, descent = top / HAUL_DESCENT;
-  float cruiseTime = (v < 60 ? 270 : 430) - (climb + descent) / (v * mean) - haulFinal(plane) / PLANES[plane].approach;
+  float cruiseTime = (v < 60 ? 255 : 410) - (climb + descent) / (v * mean) - haulFinal(plane) / PLANES[plane].approach;
   return climb + descent + fmaxf(30, cruiseTime) * v * airspeedGain(top) + haulFinal(plane);
 }
 

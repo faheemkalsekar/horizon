@@ -1262,7 +1262,7 @@ static void startPushback(Sim &s, int ap, float tyaw) {
 
 // Pause menu: jump past the taxi. Out to the runway, lined up and cleared, or in to the stand and parked.
 static bool canSkipTaxi(const Sim &s) {
-  if (s.replay || s.onStrip || s.onWater) return false;
+  if (s.replay || s.onStrip || s.onWater || s.onCarrier || (s.mode != ROUTE && s.mode != FREEPLAY)) return false;
   return (s.phase == P_PUSHBACK && s.plane != GLIDER) || s.phase == P_TAXI || s.phase == P_PARKING ||
          (s.phase == P_ROLLOUT && s.v < 30);
 }
@@ -1664,6 +1664,8 @@ static void lessonStep(Sim &s, float dt) {
 
 // ---- MISSION and LANDING setups
 static void placeAir(Sim &s, float x, float y, float h, float yaw, float v) {
+  radioClear(s);  // starting in the air: nothing left over from the gate
+  s.talk = TALK_AIRBORNE;
   s.gear = h < 150 ? 1 : 0;
   s.heliAlt = h;
   s.x = x; s.y = y; s.h = h; s.yaw = yaw; s.v = v;
@@ -3093,7 +3095,10 @@ static void simStep(Sim &s, float inR, float inP, float dt) {
         } else {
           startPushback(s, s.ap, 0);
         }
-      } else if (s.phase == P_CRASHED) simReset(s, false);
+      } else if (s.phase == P_CRASHED) {
+        if (s.longHaul) s.rng = s.seed;  // try the same crossing again
+        simReset(s, false);
+      }
       else if (s.ap == 1) startReturn(s);  // at the destination: fly home
       else simReset(s);                    // home again: trip done, next destination
     }
@@ -7119,6 +7124,9 @@ static void drawSim(Strip &st, const View &v, bool photoQuality = false) {
     const int step = photoQuality ? 1 : 2;
     const int32_t sx = step * v.R[0], sy = step * v.R[1], sz = step * v.R[2];
     uint16_t last = 0;
+    int32_t fieldX = INT32_MIN, fieldY = 0, fieldTone = 0;
+    uint16_t hazeIn = 0, hazeOut = 0;
+    int32_t hazeFade = -1;
     // A row of pixels lies along one straight line on the ground: leave out everything that line can't touch.
     uint8_t rowFields[MAX_AIRPORTS];
     int rowFieldCount = 0;
@@ -7288,8 +7296,13 @@ static void drawSim(Strip &st, const View &v, bool photoQuality = false) {
           } else {
             int32_t ty = gy >> 13;
             int32_t tx = (gx + ty * 5003) >> 13;  // every row of fields is shifted, so they don't line up in a grid
-            uint32_t h = (uint32_t)(tx * 0x9E37) ^ (uint32_t)(ty * 0x79B9);
-            c = FARM[((h >> 7 ^ h >> 3) & 7) * 2 + (inv < v.invA ? ((gx >> 11) + (gy >> 11)) & 1 : 0)];
+            if (tx != fieldX || ty != fieldY) {  // neighbouring pixels nearly always share a field
+              fieldX = tx;
+              fieldY = ty;
+              uint32_t h = (uint32_t)(tx * 0x9E37) ^ (uint32_t)(ty * 0x79B9);
+              fieldTone = ((h >> 7 ^ h >> 3) & 7) * 2;
+            }
+            c = FARM[fieldTone + (inv < v.invA ? ((gx >> 11) + (gy >> 11)) & 1 : 0)];
           }
           if (v.cloudSheet) {
             int32_t layer = (int32_t)((int64_t)inv * v.sheetRatio >> 10);
@@ -7311,11 +7324,18 @@ static void drawSim(Strip &st, const View &v, bool photoQuality = false) {
         }
       }
       if (invp && invp <= v.invA * 2) simple = false;  // near, detailed ground: keep every row
-      if (invp > invF && invp <= v.invH) c = blend565(c, HAZE, (invp - invF) * fadeScale >> 16);
+      if (invp > invF && invp <= v.invH) {  // fade into the haze; neighbours usually repeat colour and distance
+        const int32_t fade = (invp - invF) * fadeScale >> 16;
+        if (c != hazeIn || fade != hazeFade) { hazeIn = c; hazeFade = fade; hazeOut = blend565(c, HAZE, fade); }
+        c = hazeOut;
+      }
       if (step == 1) { p[x] = c; continue; }
       // the pixel between two samples is their average: edges soften instead of turning into 2-pixel blocks
-      if (x) p[x - 1] = c == last ? c : blend565(last, c, 16);
-      p[x] = p[x + 1] = last = c;
+      if (c != last) {  // otherwise the pixel before already holds this colour
+        if (x) p[x - 1] = blend565(last, c, 16);
+        last = c;
+      }
+      p[x] = p[x + 1] = c;
     }
     prevSimple = simple;
   }

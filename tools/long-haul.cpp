@@ -99,7 +99,7 @@ int main(int argc, char **argv) {
         s.cam = cam;
       }
     }
-    const bool ok = s.phase == P_PARKED && s.ap == (leg ? 0 : 1) && t > 600 && t < (failure ? 1200 : 930) && calls >= (skip ? 25 : 35) && s.landSide == s.ap &&
+    const bool ok = s.phase == P_PARKED && s.ap == (leg ? 0 : 1) && airborne > 540 && airborne < (failure ? 900 : 720) && t < (failure ? 1260 : 960) && calls >= (skip ? 25 : 35) && s.landSide == s.ap &&
                     top > s.haulCruise - 150 && s.fuel > 0;
     printf("%s leg %d: %s, gate to gate %d:%02d, airborne %d:%02d, top %.0f m, %d calls\n", ok ? "OK  " : "FAIL", leg,
            s.phase == P_PARKED ? "parked" : s.flash ? s.flash : "not parked", (int)t / 60, (int)t % 60, (int)airborne / 60,
