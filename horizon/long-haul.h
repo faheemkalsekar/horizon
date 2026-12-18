@@ -108,6 +108,21 @@ static void altitudeWords(float metres, char *out, size_t size) {
   else snprintf(out, size, "%d,%d00 FEET", feet / 1000, feet % 1000 / 100);
 }
 static float haulFinal(uint8_t plane);
+// The airline is the one whose tail you're flying: the livery's colour, or the aircraft's own on CLASSIC.
+static const char *airlineCallsign(const Sim &s) {
+  int r, g, b;
+  unpack565(s.livery ? LIVERIES[s.livery].tail : PLANES[s.plane].tail, r, g, b);
+  const int hi = r > g ? (r > b ? r : b) : (g > b ? g : b), lo = r < g ? (r < b ? r : b) : (g < b ? g : b);
+  if (hi < 90 || hi - lo < 40) return "NEW ZEALAND";  // black tail
+  float hue = hi == r ? 60.0f * (g - b) / (hi - lo) : hi == g ? 120 + 60.0f * (b - r) / (hi - lo) : 240 + 60.0f * (r - g) / (hi - lo);
+  if (hue < 0) hue += 360;
+  static const struct { float upTo; const char *name; } BY_HUE[] = {
+      {10, "QANTAS"},   {40, "JETSTAR"},  {62, "SINGAPORE"}, {100, "TOPEND"},    {150, "SHAMROCK"},
+      {182, "PACIFIC"}, {212, "AIRCALIN"}, {245, "REX"},     {300, "VELOCITY"}, {335, "BONZA"}, {361, "QANTAS"}};  // red is Qantas
+  for (const auto &a : BY_HUE)
+    if (hue < a.upTo) return a.name;
+  return "QANTAS";
+}
 // Turning back: how far out the return circuit turns round, to come down from 3,000 ft on a normal approach.
 static float turnPoint(const Sim &s) { return haulFinal(s.plane) + 3500; }
 static float haulToGo(const Sim &s) {  // metres to the destination threshold, along the approach
@@ -125,7 +140,7 @@ static void radioWord(const Sim &s, char code, char *out, size_t size) {
   };
   const bool arriving = s.talk >= TALK_DESCENT;
   switch (code) {
-    case 'C': snprintf(out, size, "QANTAS %d", 401 + (int)(s.seed % 90)); break;
+    case 'C': snprintf(out, size, "%s %d", airlineCallsign(s), 401 + (int)(s.seed % 90)); break;
     case 'F': airport(s.talkAirport); break;
     case 'D': airport(destAirport(s)); break;
     case 'T': snprintf(out, size, "%s", PLANES[s.plane].name); break;
