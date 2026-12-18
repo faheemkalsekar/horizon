@@ -72,11 +72,17 @@ static constexpr const char *CALL_MAYDAY_PRESSURE =
 static constexpr const char *CALL_MAYDAY_BIRD =
     ">MAYDAY, MAYDAY, MAYDAY, $C, BIRD STRIKE, ENGINE DAMAGE."
     "|<$C, MAYDAY ACKNOWLEDGED. RUNWAY AT $V AVAILABLE, EMERGENCY SERVICES STANDING BY.";
+// Early in a long haul, the crew turns back to the field they just left.
+static constexpr const char *CALL_TURN_BACK =
+    ">$C, REQUEST IMMEDIATE RETURN TO $V."
+    "|<$C, CLEARED TO RETURN, MAINTAIN 3,000 FEET, EXPECT ILS RUNWAY $R, EMERGENCY SERVICES STANDING BY."
+    "|>MAINTAIN 3,000, ILS RUNWAY $R, $C.";
 static constexpr const char *CALL_PAN_HYDRAULIC =
     ">PAN PAN, PAN PAN, $C, HYDRAULIC FAILURE, FLAPLESS APPROACH."
     "|<$C, PAN PAN ACKNOWLEDGED. FULL LENGTH OF THE RUNWAY AT $V AVAILABLE.";
 static constexpr const char *CALL_MASKS = ">$C, MASKS ON, DESCENDING TO 9,000 FEET.|<$C, ROGER, DESCEND TO 9,000 FEET.";
 static constexpr const char *CALL_SHUTDOWN = ">$C, ENGINE SHUT DOWN, CONTINUING ON ONE ENGINE.|<$C, ROGER.";
+static constexpr const char *CALL_SHUTDOWN_BACK = ">$C, ENGINE SHUT DOWN, RETURNING TO $V ON ONE ENGINE.|<$C, ROGER.";
 static constexpr const char *CALL_FIRE_OUT = ">$C, FIRE IS OUT, CONTINUING ON REDUCED POWER.|<$C, ROGER, NO DELAY EXPECTED.";
 static constexpr const char *CALL_FIXED = ">$C, PROBLEM FIXED, OPERATIONS NORMAL.|<$C, ROGER, CANCELLING PAN PAN.";
 
@@ -90,7 +96,15 @@ static void failureStart(Sim &s, uint8_t kind) {
     float d = hypotf(s.airports[ap].x - s.x, s.airports[ap].y + RWY_LEN / 2 - s.y);
     if (d < best) { best = d; s.divert = ap; }
   }
-  if (s.longHaul) s.divert = destAirport(s);  // the crossing goes on
+  // Long haul: early on, turn back to where you took off; further out, the crossing goes on.
+  if (s.longHaul && !s.turnBack && s.talk < TALK_DESCENT && haulToGo(s) > s.airports[1].y * 0.8f) {
+    s.turnBack = 1;
+    s.haulCleared = 914;  // 3,000 ft circuit
+    s.talk = TALK_APPROACH;
+    s.talkAirport = destAirport(s);
+    s.talkNorth = destAirport(s) == 1;
+  }
+  if (s.longHaul) s.divert = destAirport(s);
   if (kind == FAIL_DISPLAY) { s.apOn = false; s.deckAP = 0; }
   if (kind == FAIL_BIRD) {  // the flock goes past the windscreen
     s.birdX = s.x + sinf(s.yaw) * 30;
@@ -104,7 +118,10 @@ static void failureStart(Sim &s, uint8_t kind) {
   flashMsg(s, NAME[kind], false);
   static const char *const CALL[] = {nullptr, nullptr, nullptr, CALL_MAYDAY, CALL_PAN_GEAR, CALL_PAN_DISPLAY, nullptr,
                                      CALL_PAN_HYDRAULIC, nullptr, CALL_MAYDAY_PRESSURE, nullptr, CALL_MAYDAY_BIRD};
-  if (radioTalks(s)) radioSay(s, CALL[kind]);
+  if (radioTalks(s)) {
+    radioSay(s, CALL[kind]);
+    if (s.turnBack == 1) radioSay(s, CALL_TURN_BACK);
+  }
   else atcSay(s, "MAYDAY RECEIVED - DIVERT %c, %.1fKM", 'A' + s.divert, best / 1000);
 }
 
@@ -125,7 +142,7 @@ static bool failureHandle(Sim &s) {
     default: s.emerg = FAIL_NONE; flashMsg(s, "INSTRUMENTS BACK", true); break;
   }
   if (radioTalks(s))
-    radioSay(s, was == FAIL_FIRE ? CALL_FIRE_OUT : was == FAIL_PRESSURE ? CALL_MASKS : was == FAIL_BIRD ? CALL_SHUTDOWN : CALL_FIXED);
+    radioSay(s, was == FAIL_FIRE ? CALL_FIRE_OUT : was == FAIL_PRESSURE ? CALL_MASKS : was == FAIL_BIRD ? (s.turnBack ? CALL_SHUTDOWN_BACK : CALL_SHUTDOWN) : CALL_FIXED);
   return true;
 }
 

@@ -107,11 +107,15 @@ static void altitudeWords(float metres, char *out, size_t size) {
   if (feet > 10000) snprintf(out, size, "FLIGHT LEVEL %d", (feet + 500) / 1000 * 10);
   else snprintf(out, size, "%d,%d00 FEET", feet / 1000, feet % 1000 / 100);
 }
+static float haulFinal(uint8_t plane);
+// Turning back: how far out the return circuit turns round, to come down from 3,000 ft on a normal approach.
+static float turnPoint(const Sim &s) { return haulFinal(s.plane) + 3500; }
 static float haulToGo(const Sim &s) {  // metres to the destination threshold, along the approach
   float tx, ty;
   int dir;
   legDest(s, tx, ty, dir);
-  return (ty - s.y) * dir;
+  const float straight = (ty - s.y) * dir;
+  return s.turnBack == 1 ? 2 * turnPoint(s) - fminf(straight, turnPoint(s)) : straight;  // out to the turn, and back
 }
 
 static void radioWord(const Sim &s, char code, char *out, size_t size) {
@@ -323,6 +327,7 @@ static void haulSteer(const Sim &s, float &bank, float &pitch) {
   legDest(s, tx, ty, dir);
   float toGo = (ty - s.y) * dir, height = haulProfile(s, toGo, slope);
   float heading = wrapPi((dir > 0 ? 0 : (float)M_PI) + atan2f((tx - s.x) * dir, fmaxf(900, fminf(9000, toGo * 0.3f))));
+  if (s.turnBack == 1) heading = wrapPi((dir > 0 ? (float)M_PI : 0) + atan2f((s.x - tx - 1500 * dir) * dir, 3000));  // out, offset for the turn
   bank = fmaxf(-0.4f, fminf(0.4f, wrapPi(heading - s.yaw) * 1.5f));
   pitch = fmaxf(-0.27f, fminf(HAUL_CLIMB, -slope + atan2f(height - s.h, 600)));
   if (s.emerg || s.noEngine)  // short of power: never climb faster than the speed allows
@@ -331,6 +336,8 @@ static void haulSteer(const Sim &s, float &bank, float &pitch) {
 
 // Calls and clearances along the way, for every flight that uses the radio.
 static void radioFlight(Sim &s) {
+  float tx_, ty_;
+  int dir_;
   const bool quiet = !s.talkCount && s.talkLeft <= 0;
   if (s.talk == TALK_TAKEOFF && s.h > 120) {
     s.talk = TALK_AIRBORNE;
@@ -338,6 +345,7 @@ static void radioFlight(Sim &s) {
   }
   if (!s.longHaul) return;
   const float toGo = haulToGo(s);
+  if (s.turnBack == 1 && (legDest(s, tx_, ty_, dir_), (ty_ - s.y) * dir_ > turnPoint(s))) s.turnBack = 2;  // far enough out: turn round
   if (s.landSide != destAirport(s) && toGo < s.airports[1].y * 0.5f) haulWorld(s, destAirport(s));
   if (quiet && s.talk >= TALK_CLIMB && s.talk < TALK_DESCENT && toGo < haulFinal(s.plane) + (s.haulCruise - 300) / HAUL_DESCENT) {
     s.talk = TALK_DESCENT;
@@ -362,9 +370,9 @@ static void radioFlight(Sim &s) {
   } else if (s.talk == TALK_DESCENT && quiet && (s.h < 4300 || toGo < 30000)) {
     s.talk = TALK_APPROACH;
     s.talkAirport = destAirport(s);
-    s.talkNorth = s.leg == 0;
+    s.talkNorth = destAirport(s) == 1;
     radioSay(s, CALL_APPROACH);
-  } else if (s.talk == TALK_APPROACH && toGo < 18520) {
+  } else if (s.talk == TALK_APPROACH && s.turnBack != 1 && toGo < 18520) {
     s.talk = TALK_TOWER_IN;
     radioSay(s, CALL_TOWER_IN);
   }

@@ -23,7 +23,7 @@ arduino-cli compile --fqbn esp32:esp32:esp32c3:CDCOnBoot=cdc horizon
 
 Hold the board level at startup. Tap BOOT for the aircraft menu, tap to move through options, and hold to select. In flight, tap to cycle cameras and hold to pause. Every aircraft has its own flight deck: cycle to Cockpit to fly from the captain's seat.
 
-**Long haul** (mode menu) crosses the sea to another country in 10-15 minutes. Take off, keep the board level and the autopilot climbs, cruises and descends; tilt to take over, and fly the landing yourself.
+**Long haul** (mode menu) crosses the sea to another country in 10-15 minutes. Take off, and with AUTOPILOT set to AUTO HOLD in the pause menu, keep the board level and the autopilot climbs, cruises and descends (with it OFF you fly the whole way yourself); tilt to take over, and fly the landing yourself.
 
 Each country has its own weather, so you can leave in sunshine and land in rain or a crosswind. ATC warns of chop over the sea, and cloud decks are thick enough to climb through. At night, towns light up below you.
 
@@ -31,6 +31,6 @@ Passengers board before pushback, and turbulence and hard landings cost comfort.
 
 In the pause menu, SKIP TAXI jumps from the stand to the runway, or from the runway to the stand. In the 5 KM map mode a purple line shows the route to the airport you are heading for, in every mode.
 
-**Emergencies** (EMERG in the mode menu) happen in freeplay and long haul: engine fire, stuck gear, dead instruments, lost hydraulics (no flaps until you lower them on the alternate system, so land faster), lost cabin pressure (masks on and descend below 10,000 ft before the crew passes out) or a bird strike just after takeoff (shut the engine down before it catches fire). Hold BOOT to reach the control that deals with it, then hold again to use it.
+**Emergencies** (EMERG in the mode menu) happen in freeplay and long haul: engine fire, stuck gear, dead instruments, lost hydraulics (no flaps until you lower them on the alternate system, so land faster), lost cabin pressure (masks on and descend below 10,000 ft before the crew passes out) or a bird strike just after takeoff (shut the engine down before it catches fire). On a long haul, a failure early in the climb turns you back: ATC clears a 3,000 ft circuit and you land where you took off, then fly the crossing again. You get at most one failure per trip. Hold BOOT to reach the control that deals with it, then hold again to use it.
 
 The `case/` directory contains the printable enclosure and its generator. The `tools/` directory contains the desktop renderer and clock sync script.

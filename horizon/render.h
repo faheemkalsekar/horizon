@@ -889,6 +889,7 @@ struct Sim {
   // passengers and the flight report
   uint16_t pax;
   uint8_t fromAp, emergNext;
+  uint8_t turnBack;  // long haul: 1 flying out for a return circuit, 2 back towards the departure runway
   float fuelStart, boardT;
 };
 static void placeAir(Sim &s, float x, float y, float h, float yaw, float v);
@@ -1179,8 +1180,8 @@ static bool finishesOnRunway(const Sim &s) {
 static void legDest(const Sim &s, float &tx, float &ty, int &dir) {
   dir = 1;
   if (s.mode == ROUTE) {
-    if (s.leg == 0) { tx = s.airports[1].x; ty = s.airports[1].y; }
-    else { tx = 0; ty = RWY_LEN; dir = -1; }
+    if (!(s.leg ^ (s.turnBack != 0))) { tx = s.airports[1].x; ty = s.airports[1].y; }  // landing north at the far field
+    else { tx = 0; ty = RWY_LEN; dir = -1; }                                               // landing south at home
   } else if (missionIs(s, M_BUSH) && s.nstrips) {
     const Sim::Strip &strip = s.strips[s.bushLeg];
     tx = strip.x; ty = strip.y;
@@ -1213,7 +1214,7 @@ static void legDest(const Sim &s, float &tx, float &ty, int &dir) {
 }
 // The airport this flight is heading for, or -1 (freeplay: anywhere).
 static int destAirport(const Sim &s) {
-  if (s.mode == ROUTE) return s.leg ? 0 : 1;
+  if (s.mode == ROUTE) return (s.leg ^ (s.turnBack != 0)) ? 0 : 1;  // a turn-back lands where it took off
   if (missionIs(s, M_BUSH)) return -1;
   if (missionIs(s, M_CUSTOM)) return s.customTo;
   if (missionIs(s, M_ISLAND_SHUTTLE)) return s.trainingStage ? 0 : ISLAND_AP;
@@ -1252,6 +1253,7 @@ static void startPushback(Sim &s, int ap, float tyaw) {
   s.haulTime = 0;
   s.boardT = 0;
   s.comfort = 100;
+  s.turnBack = 0;
   s.fuelStart = s.fuel;
   {  // seats and how full the flight is
     static constexpr uint16_t SEATS[PLANE_COUNT] = {296, 34, 516, 8, 100, 19, 12, 1};
@@ -3154,7 +3156,12 @@ static void simStep(Sim &s, float inR, float inP, float dt) {
         if (s.longHaul) s.rng = s.seed;  // try the same crossing again
         simReset(s, false);
       }
-      else if (s.ap == 1) startReturn(s);  // at the destination: fly home
+      else if (s.turnBack && !s.leg) {  // turned back: the same crossing again, in a sound aircraft
+        s.rng = s.seed;
+        simReset(s);
+        s.emergAt = -1;  // the same seed would plan the same failure
+      }
+      else if (s.ap == 1) startReturn(s);  // at the destination: fly home (or again, after a turn-back)
       else simReset(s);                    // home again: trip done, next destination
     }
     return;
@@ -3291,7 +3298,8 @@ static void simStep(Sim &s, float inR, float inP, float dt) {
   const float DRAG = planeDrag(s.plane);
   // hands-off autopilot: hold the board level for 4 s in cruise and it flies itself (heading + altitude);
   // tilt it again to take over
-  if ((s.apEnabled || s.longHaul) && !displaysDead(s) && !s.deckAP && !s.deckGoAround && s.phase == P_AIR && !isExtraMission(s)) {
+  // (only with AUTOPILOT ON in the pause menu, long haul included)
+  if (s.apEnabled && !displaysDead(s) && !s.deckAP && !s.deckGoAround && s.phase == P_AIR && !isExtraMission(s)) {
     bool level = fabsf(inR) < 4 && fabsf(inP) < 4;
     if (s.apOn && (fabsf(inR) > 8 || fabsf(inP) > 8)) { s.apOn = false; s.apStill = 0; flashMsg(s, "AP OFF", false); }
     s.apStill = level ? s.apStill + dt : 0;
@@ -3681,7 +3689,7 @@ static void simStep(Sim &s, float inR, float inP, float dt) {
       s.fuelStart = s.fuel;
       s.handlingPenalty = 0;
       s.airT = 0;
-      if (!s.emerg) s.emergAt = 0;
+      if (!s.emerg && s.emergAt > 0) s.emergAt = 0;  // planned but not yet happened: plan again; once one has happened, none this trip
     }
     else if (s.v > 5 && !runwayAt(s, s.x, s.y) && !(s.onWater && lakeAt(s, s.x, s.y) >= 0)) {
       flashMsg(s, "OFF RUNWAY", false);
@@ -6666,7 +6674,8 @@ static void simView(const Sim &s0, View &v) {
     if (s.phase == P_PARKED) snprintf(v.end2, sizeof v.end2, "TOUCHDOWN %.1f m/s", s.tdVs);
     else snprintf(v.end2, sizeof v.end2, "%s", s.flash ? s.flash : "");
     snprintf(v.end3, sizeof v.end3, "%s", s.phase == P_PARKED ? "PUSHBACK NEXT" : "RESTARTING AT RUNWAY");
-  } else if (s.phase == P_PARKED && s.ap == 1) snprintf(v.end3, sizeof v.end3, "RETURN FLIGHT NEXT");
+  } else if (s.phase == P_PARKED && s.turnBack) snprintf(v.end3, sizeof v.end3, "SAME FLIGHT AGAIN, NEW AIRCRAFT");
+  else if (s.phase == P_PARKED && s.ap == 1) snprintf(v.end3, sizeof v.end3, "RETURN FLIGHT NEXT");
   else snprintf(v.end3, sizeof v.end3, "SCORE %d  BEST %d", s.score, s.best);
   v.report[0][0] = 0;
   if (s.phase == P_PARKED && (s.mode == ROUTE || s.mode == FREEPLAY) && !s.onStrip && !s.onWater && !s.onCarrier && s.tdVs < 0) {
@@ -6679,7 +6688,8 @@ static void simView(const Sim &s0, View &v) {
     place(s.ap, to, sizeof to);
     const int minutes = (int)s.haulTime / 60, seconds = (int)s.haulTime % 60;
     const char *touch = s.tdVs > -0.6f ? "BUTTER" : s.tdVs > -1.5f ? "SMOOTH" : s.tdVs > -2.5f ? "FIRM" : "HARD";
-    snprintf(v.report[0], sizeof v.report[0], "%s - %s", from, to);
+    if (s.turnBack) snprintf(v.report[0], sizeof v.report[0], "BACK TO %s", to);
+    else snprintf(v.report[0], sizeof v.report[0], "%s - %s", from, to);
     snprintf(v.report[1], sizeof v.report[1], "TIME %d:%02d   %d PASSENGERS", minutes, seconds, s.pax);
     snprintf(v.report[2], sizeof v.report[2], "LANDING %.1f M/S  %s", s.tdVs, touch);
     snprintf(v.report[3], sizeof v.report[3], "FUEL USED %d%%   COMFORT %d%%", (int)lroundf(fmaxf(0, s.fuelStart - s.fuel) * 100), (int)s.comfort);

@@ -24,9 +24,10 @@ static void save(const char *name) {
 }
 int main(int argc, char **argv) {
   const int plane = argc > 1 ? atoi(argv[1]) : 0;
-  const bool quiet = argc > 3;
+  const bool quiet = argc > 3 && argv[3][0] == 'q';  // args: aircraft seed q(uiet)|v failure skip
   s.mode = ROUTE; s.longHaul = true; s.plane = plane; s.rng = argc > 2 ? atoi(argv[2]) : 1234; s.tod = 0.35f;
   s.wxChoice = getenv("WX") ? atoi(getenv("WX")) : 1;  // WX=0: random weather at both ends
+  s.apEnabled = true;  // AUTOPILOT: AUTO HOLD in the pause menu; it flies the crossing
   simReset(s);
   printf("%s: %s to %s, %.0f km at %.0f m\n", PLANES[plane].name, HAUL_LANDS[s.homeLand].city, HAUL_LANDS[s.awayLand].city,
          s.airports[1].y / 1000, s.haulCruise);
@@ -43,7 +44,7 @@ int main(int argc, char **argv) {
       float roll = 0, pitch = 0, tx, ty;
       int dir;
       legDest(s, tx, ty, dir);
-      const float toGo = (ty - s.y) * dir;
+      const float toGo = haulToGo(s);  // along the flight path (out and back on a turn-back)
       if (s.phase == P_TAKEOFF) pitch = s.v >= PLANES[plane].rotate ? 18 : 0;
       else if (s.phase == P_AIR && !s.apOn) {  // by hand: climb away, or land
         bool landing = toGo < haulFinal(s.plane) && s.talk > TALK_AIRBORNE;
@@ -76,7 +77,8 @@ int main(int argc, char **argv) {
       }
       if (skip && t > 1 && !radioPending(s) && (s.phase == P_PUSHBACK || (s.phase == P_ROLLOUT && s.v < 30))) skipTaxi(s);
       before = s.phase;
-      if (failure && !leg && s.phase == P_AIR && airborne > 300 && airborne < 300.03f) failureStart(s, failure);
+      const float when = failure == FAIL_BIRD ? 8 : 300;  // birds in the climb-out, the rest at cruise
+      if (failure && !leg && s.phase == P_AIR && airborne > when && airborne < when + 0.03f) failureStart(s, failure);
       if (s.emergT > 10) failureHandle(s);
       lastX = s.x; lastY = s.y;
       uint8_t side = s.landSide;
@@ -103,6 +105,17 @@ int main(int argc, char **argv) {
         save(name);
         s.cam = cam;
       }
+    }
+    if (failure == FAIL_BIRD) {  // turns back and lands where it took off
+      const bool back = s.phase == P_PARKED && s.ap == 0 && s.turnBack && airborne < 480 && calls >= 12;
+      printf("%s turn-back: %s at %s, airborne %d:%02d, %d calls\n", back ? "OK  " : "FAIL", s.phase == P_PARKED ? "parked" : s.flash ? s.flash : "not parked",
+             s.ap ? "the destination" : "the departure field", (int)airborne / 60, (int)airborne % 60, calls);
+      failures += !back;
+      for (int i = 0; i < 50 * 12 && s.phase == P_PARKED; i++) simStep(s, 0, 0, 0.02f);  // the card, then the same crossing again
+      const bool again = s.phase != P_PARKED && !s.turnBack && s.leg == 0 && s.emergAt < 0 && destAirport(s) == 1;
+      printf("%s then the same crossing again, with no failure planned\n", again ? "OK  " : "FAIL");
+      failures += !again;
+      break;
     }
     const bool ok = s.phase == P_PARKED && s.ap == (leg ? 0 : 1) && airborne > 540 && airborne < (failure ? 900 : 720) && t < (failure ? 1260 : 960) && calls >= (skip ? 25 : 35) && s.landSide == s.ap &&
                     top > s.haulCruise - 150 && s.fuel > 0;
