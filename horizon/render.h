@@ -18,6 +18,9 @@ extern "C" unsigned long micros(void);
 #define PROF_T() 0UL
 #endif
 static unsigned long profGround, profSpr, profHud, profView;
+#ifndef ARDUINO
+static int hostBuildings, hostWetBuildings;
+#endif
 // fine-grained simView profile: time spent from each mark to the next
 static unsigned long profSec[8], profLast;
 static int profCur = -1;
@@ -879,6 +882,14 @@ struct Sim {
   uint8_t landSide;                // country whose scenery is loaded
   float haulCruise, haulCleared;   // cruising level and the level you're cleared to, metres
   float haulTime;
+  // weather on a long haul: each country its own, and a patch of chop over the sea (metres along the crossing)
+  uint8_t homeWeather, awayWeather;
+  float homeWind, awayWind, chopStart, chopEnd, chop;
+  bool chopCalled;
+  // passengers and the flight report
+  uint16_t pax;
+  uint8_t fromAp, emergNext;
+  float fuelStart, boardT;
 };
 static void placeAir(Sim &s, float x, float y, float h, float yaw, float v);
 static float terrainHeight(const Sim &s, float x, float y);
@@ -926,8 +937,10 @@ static float weatherEcho(const Sim &s, float x, float y) {
   }
   return strongest;
 }
+static float haulChop(const Sim &s);
 static float weatherTurbulence(const Sim &s) {
-  if (s.weather == WX_WINDY) return 1.4f;
+  if (const float chop = haulChop(s)) return chop;
+  if (s.weather == WX_WINDY && s.h < 2500) return 1.4f;
   if (!s.weatherCellCount || s.h >= s.cloudTop) return 0;
   float echo = weatherEcho(s, s.x, s.y);
   // Ease out in the last 70 m of cloud and resume on descent.
@@ -976,6 +989,28 @@ static inline const char *rwyName(float yaw) { return fabsf(wrapPi(yaw)) < 1.6f 
 static inline int aiCallsign(int i) { return 100 + (i * 137 + 41) % 900; }
 #include "long-haul.h"
 #include "failures.h"
+
+// Is (x, y) water, or within margin metres of it? Sea, lakes, the bay (an oval, the last lake) and the river.
+// Nothing built or planted goes there.
+static bool waterAt(const Sim &s, float x, float y, float margin = 0) {
+  if (overSea(s, x, y) || (margin > 0 && (overSea(s, x, y - margin) || overSea(s, x, y + margin)))) return true;
+  for (int k = 0; k < s.nlakes; k++) {
+    const Sim::Lake &lake = s.lakes[k];
+    const float rx = lake.r + margin, ry = lake.r * 0.8f + margin;
+    if (fabsf(x - lake.x) > rx || fabsf(y - lake.y) > ry) continue;  // cheap reject
+    const float lx = (x - lake.x) / rx, ly = (y - lake.y) / ry;
+    if (lx * lx + ly * ly < 1.05f) return true;
+  }
+  const float half = LOCATIONS[s.location].riverWidth / 2 + margin;
+  for (int k = 0; LOCATIONS[s.location].riverWidth > 0 && k < 13; k++) {
+    const float ax = s.riverX[k], ay = s.riverY[k], dx = s.riverX[k + 1] - ax, dy = s.riverY[k + 1] - ay;
+    if (x < fminf(ax, ax + dx) - half || x > fmaxf(ax, ax + dx) + half || y < fminf(ay, ay + dy) - half || y > fmaxf(ay, ay + dy) + half) continue;
+    const float L2 = dx * dx + dy * dy, t = L2 > 0 ? fmaxf(0, fminf(1, ((x - ax) * dx + (y - ay) * dy) / L2)) : 0;
+    const float ox = x - ax - dx * t, oy = y - ay - dy * t;
+    if (ox * ox + oy * oy < half * half) return true;
+  }
+  return false;
+}
 
 // Is airport ap's runway in use by anyone other than AI `self` (-1: ask for the player)?
 // Taking off, lined up, rolling out, about to land (final within 3 km) or the player cleared to land.
@@ -1213,6 +1248,15 @@ static void startPushback(Sim &s, int ap, float tyaw) {
   s.holdMsg = false;
   s.talkAirport = ap;
   s.talkNorth = fabsf(wrapPi(tyaw)) < 1.6f;
+  s.fromAp = ap;
+  s.haulTime = 0;
+  s.boardT = 0;
+  s.comfort = 100;
+  s.fuelStart = s.fuel;
+  {  // seats and how full the flight is
+    static constexpr uint16_t SEATS[PLANE_COUNT] = {296, 34, 516, 8, 100, 19, 12, 1};
+    s.pax = SEATS[s.plane] * (70 + s.seed % 31) / 100;
+  }
   const bool talks = radioTalks(s);
   if (talks) {
     radioClear(s);
@@ -2713,8 +2757,11 @@ static void simReset(Sim &s, bool fromGate = true) {
   } else {
     makeRoute(s, 0, RWY_LEN, s.airports[1].x, s.airports[1].y, 1);
   }
-  if (s.longHaul) haulWorld(s, 0);
-  else worldInit(s);
+  if (s.longHaul) {  // scenery only; each country's weather is picked below, with the trip's weather
+    s.homeWeather = s.awayWeather = s.weather;
+    s.homeWind = s.awayWind = 0;
+    haulWorld(s, 0);
+  } else worldInit(s);
   if (fullMap(s)) s.airports[ISLAND_AP] = {s.bayX - 100, s.bayY - RWY_LEN / 2};  // the island field
   // Keep seeded traffic, weather and missions aligned with saves from before storm cells were removed.
   for (int i = 0; i < 6; i++) frand(s.rng);
@@ -2741,6 +2788,11 @@ static void simReset(Sim &s, bool fromGate = true) {
   if (s.weather == WX_STORM) { s.cloudBase = 220; s.cloudTop = 520; }
   s.lead = -1;
   if (s.weather == WX_WINDY) s.wind = (frand(s.rng) < 0.5f ? -1 : 1) * (5 + frand(s.rng) * 4);
+  if (s.longHaul) {
+    if (wxLayer(s.weather)) { s.cloudBase = 500 + (s.seed % 300); s.cloudTop = s.cloudBase + 1100; }  // a deck to climb through
+    haulWeather(s);  // the far country's weather and wind, and the chop on the way
+    haulWorld(s, 0);  // rebuilt with the home weather set (scenery is seeded, so it doesn't change)
+  }
   if (s.mode == MISSION) missionStart(s);
   else if (s.mode == LANDING) landingStart(s);
   else if (fromGate) startPushback(s, 0, 0);
@@ -2945,8 +2997,11 @@ static float glideEstimate(uint8_t id) {
 static void updateWingControls(Sim &s, float dt) {
   bool supported = s.plane != HELICOPTER && s.mode != MISSION;
   bool approach = s.phase == P_AIR && s.h < 180 && s.vs < -0.25f && s.v < PLANES[s.plane].approach * 1.16f;
+  const bool approach2 = s.phase == P_AIR && s.h < 180 && s.vs < -0.25f && s.v < PLANES[s.plane].approach * 1.16f + flaplessMargin(s);
   float flapTarget = !supported || s.plane == GLIDER ? 0 : s.phase == P_TAKEOFF ? 0.4f :
-                     approach || s.phase == P_ROLLOUT ? 1 : 0;
+                     approach || approach2 || s.phase == P_ROLLOUT ? 1 : 0;
+  if (s.emerg == FAIL_HYDRAULIC) flapTarget = 0;  // no pressure to move them
+  if (s.emerg == FAIL_HYD_ALT) flapTarget = fminf(flapTarget, 0.5f);
   float spoilerTarget = supported && s.plane == GLIDER && s.phase == P_AIR ? s.airbrakes : supported && s.phase == P_ROLLOUT && !s.onWater && s.v > 10 && s.vs <= 0 ? 1 : 0;
   s.flaps += fmaxf(-dt, fminf(dt, flapTarget - s.flaps));
   s.spoilers += fmaxf(-dt * 2, fminf(dt * 2, spoilerTarget - s.spoilers));
@@ -3125,7 +3180,8 @@ static void simStep(Sim &s, float inR, float inP, float dt) {
     float ox, oy;
     airportOrigin(s, s.ap, ox, oy);
     const bool talks = radioTalks(s);
-    if (s.pb == 0 && talks && radioPending(s)) return;  // no moving before the controller says so
+    if (s.pb == 0) s.boardT += dt;
+    if (s.pb == 0 && talks && (radioPending(s) || s.boardT < 10)) return;  // boarding, then the controller's word
     if (s.pb == 0) {  // tug pushes straight back onto the apron lane
       approach(-4, 1.5f, 2);
       if (s.x <= s.wpx[0]) { s.x = s.wpx[0]; s.v = 0; s.pb = 1; }
@@ -3388,7 +3444,7 @@ static void simStep(Sim &s, float inR, float inP, float dt) {
     if (missionIs(s, M_PARABOLA)) s.extra.metric = L / g;
     float cp = cosf(s.pitch), cb = cosf(s.bank), sb = sinf(s.bank);
     float q = (L * cb - g * cp) / s.v;
-    float stall = plane.rotate - 8 - 6 * s.gear;
+    float stall = plane.rotate - 8 - 6 * s.gear + (s.emerg == FAIL_HYDRAULIC ? 6 : s.emerg == FAIL_HYD_ALT ? 3 : 0);
     if (missionIs(s, M_FLAPS)) stall -= 8 * s.extra.setting;  // flaps come out with the gear: slower stall
     if (s.v < stall) {
       q -= (stall - s.v) * 0.06f;
@@ -3406,6 +3462,7 @@ static void simStep(Sim &s, float inR, float inP, float dt) {
     if (s.yaw > M_PI) s.yaw -= 2 * M_PI; else if (s.yaw < -M_PI) s.yaw += 2 * M_PI;
     float vt = s.longHaul ? (haulToGo(s) < haulFinal(s.plane) + 600 && s.h < 1500 ? plane.approach : s.h > 2500 ? plane.cruise * 1.1f : plane.cruise) :
                s.gate >= NG - 3 && (s.mode == ROUTE || s.mode == LANDING || s.h < 100) ? plane.approach : plane.cruise;  // autothrottle: slow down for the approach
+    if (vt <= plane.approach) vt += flaplessMargin(s);  // a faster approach without flaps
     if (s.mode == MISSION && s.mission == M_REFUEL) vt = s.tkV + fmaxf(-10, fminf(15, (s.tkY - s.y - 40) * 0.08f));  // close up on the tanker
     if (s.mode == MISSION && s.mission == M_SKYDIVE && !s.jumped) vt = fminf(vt, dropSpeedLimit(s) - 6);  // jump speed
     // formation: behind an airborne AI within 3 km, heading roughly the same way -> match its speed,
@@ -3585,7 +3642,9 @@ static void simStep(Sim &s, float inR, float inP, float dt) {
   s.y += s.v * ground * cp * cosf(s.yaw) * dt;
   if (s.phase == P_AIR) s.x += s.wind * dt;  // crosswind drift
   float gust = s.phase == P_AIR ? weatherTurbulence(s) : 0;
+  if (s.emerg == FAIL_BIRD && s.phase == P_AIR) gust += 0.35f;  // damaged engine shakes the airframe
   if (gust > 0) {
+    s.comfort = fmaxf(0, s.comfort - gust * 1.6f * dt);  // the cabin feels every bump
     float t = s.gustT += dt, k = gust;
     s.bank += (sinf(t * 1.7f) + sinf(t * 4.1f + 1.3f)) * 0.12f * k * dt;
     s.pitch += (sinf(t * 2.3f + 0.7f) + sinf(t * 5.3f)) * 0.025f * k * dt;
@@ -3619,6 +3678,7 @@ static void simStep(Sim &s, float inR, float inP, float dt) {
       s.cntTakeoff++;
       s.achNew |= 1u << A_FIRST_FLIGHT;
       s.comfort = 100;
+      s.fuelStart = s.fuel;
       s.handlingPenalty = 0;
       s.airT = 0;
       if (!s.emerg) s.emergAt = 0;
@@ -4060,6 +4120,8 @@ struct View {
   bool arrowRed;   // the off-screen arrow points back to the corridor
   float mhx, mhy;  // minimap heading
   char spd[12], alt[12], vs[12], gate[24], hint[36], end1[16], end2[40], end3[40], clock[24];
+  char report[4][40];  // flight report at the stand: route, time and passengers, landing, fuel and comfort
+  uint8_t reportStars;
   // night: point lights (stars, runway/taxiway lights) drawn on the ground; nav lights drawn last
   struct Light { int16_t x, y; uint16_t c; uint8_t sz; };
   Light glow[440], nav[40];
@@ -4821,6 +4883,27 @@ static void simView(const Sim &s0, View &v) {
       v.glow[v.nglow++] = {(int16_t)sx, (int16_t)sy, (h >> 20) & 1 ? RGB(255, 255, 255) : RGB(170, 180, 210), 1};
     }
   }
+  if (PAL.night && seeGround && s.longHaul && ez > 1200 && !v.deck) {  // towns glowing across the land below
+    const float CELL = 3000, reach = fminf(36000, v.invH / 6.4f);
+    const int ci = (int)floorf(s.x / CELL), cj = (int)floorf(s.y / CELL), span = (int)(reach / CELL) + 1;
+    int budget = 300;
+    for (int j = cj - span; j <= cj + span && budget > 0; j++)
+      for (int i = ci - span; i <= ci + span && budget > 0; i++) {
+        const uint32_t h = hash2(i, j, 4242);
+        if (h % 3) continue;  // one cell in three has a town
+        const float tx = (i + ((h >> 4) & 255) / 256.0f) * CELL, ty = (j + ((h >> 12) & 255) / 256.0f) * CELL;
+        if (waterAt(s, tx, ty) || hypotf(tx - s.x, ty - s.y) > reach) continue;
+        const int count = 6 + (h >> 20) % 9, spread = 500 + (h >> 24) % 700;  // bigger towns spread wider
+        for (int k = 0; k < count && budget > 0; k++, budget--) {
+          const uint32_t g = hash2(i * 7 + k, j, 977);
+          // points bunch towards the town centre, which glows brighter
+          const float r = spread * ((g & 255) / 255.0f) * ((g >> 8 & 255) / 255.0f), a = (g >> 16 & 1023) * 0.00614f;
+          const int before = v.nglow;
+          light(v.glow, v.nglow, 440, tx + r * cosf(a), ty + r * sinf(a), 0, (g >> 26) & 3 ? RGB(255, 190, 100) : RGB(255, 240, 205), true);
+          if (v.nglow > before && k < 2) v.glow[before].sz = 2;
+        }
+      }
+  }
   if (PAL.night && seeGround) {
     for (int ap = 0; ap < airportCount(s); ap++) {
       float ox, oy;
@@ -4901,7 +4984,7 @@ static void simView(const Sim &s0, View &v) {
         uint32_t h = hash2(i, j, 31);
         if ((h & 3) == 0) continue;  // 3 of 4 cells have a town
         float tx = (i + 0.2f + ((h >> 4) & 255) / 420.0f) * CELL, ty = (j + 0.2f + ((h >> 12) & 255) / 420.0f) * CELL;
-        if (overSea(s, tx, ty)) continue;
+        if (waterAt(s, tx, ty)) continue;
         bool nearField = false;  // keep airports dark around their runways
         for (int ap = 0; ap < airportCount(s); ap++)
           if (fabsf(tx - s.airports[ap].x) < 900 && ty > s.airports[ap].y - 1200 && ty < s.airports[ap].y + RWY_LEN + 1200) nearField = true;
@@ -5428,7 +5511,8 @@ static void simView(const Sim &s0, View &v) {
               float pad = city ? 70 : 40;
               skip = bx > F.x0 - pad && bx < F.x1 + pad && by > F.y0 - pad && by < F.y1 + pad;
             }
-            for (int k = 0; k < s.nlakes && !skip; k++)
+            if (!skip) skip = waterAt(s, bx, by, (city ? 45 : 20) + 10);  // nothing standing in the water
+            for (int k = 0; k < s.nlakes && !skip; k++)  // the bay's island stays clear too
               skip = fabsf(bx - s.lakes[k].x) < s.lakes[k].r * 1.1f && fabsf(by - s.lakes[k].y) < s.lakes[k].r;
             for (int r = 0; r < s.nroads && !skip; r++)
               for (int sg = 0; sg + 1 < s.roads[r].n && !skip; sg++) {
@@ -5458,6 +5542,10 @@ static void simView(const Sim &s0, View &v) {
             float rad = fmaxf(fmaxf(wd, dp), ht);
             if (c[2] < -rad || fabsf(c[0]) > c[2] + rad * 1.5f || (c[2] > 0 && rad * focal < c[2] * 0.7f)) continue;
             bld[nb] = {bx - wd / 2, bx + wd / 2, by - dp / 2, by + dp / 2, ht};
+#ifndef ARDUINO  // host tests count buildings that end up in water
+            hostBuildings++;
+            hostWetBuildings += waterAt(s, bx, by);
+#endif
             ob[no++] = {(bx - ex) * (bx - ex) + (by - ey) * (by - ey), 3, (uint8_t)nb, 0};
             nb++;
           }
@@ -6075,13 +6163,7 @@ static void simView(const Sim &s0, View &v) {
         if ((hh & land.treeMask) != 0) continue;
         float wx = (i + 0.2f + ((hh >> 4) & 255) / 420.0f) * CELL, wy = (j + 0.2f + ((hh >> 12) & 255) / 420.0f) * CELL;
         if (city && !cityPark((int)floorf(wx / (1 << CITY_BLOCK_SHIFT)), (int)floorf(wy / (1 << CITY_BLOCK_SHIFT)))) continue;
-        bool inLake = false;  // no trees in the water
-        for (int k = 0; k < s.nlakes && !inLake; k++) {
-          if (fabsf(wx - s.lakes[k].x) > s.lakes[k].r * 1.1f || fabsf(wy - s.lakes[k].y) > s.lakes[k].r) continue;  // cheap reject
-          float lx = (wx - s.lakes[k].x) / s.lakes[k].r, ly = (wy - s.lakes[k].y) / (s.lakes[k].r * 0.8f);
-          inLake = lx * lx + ly * ly < 1.1f;
-        }
-        if (inLake || overSea(s, wx, wy)) continue;
+        if (waterAt(s, wx, wy, 6)) continue;  // no trees in the water
         // keep the airports (runway, apron, terminal) clear
         bool onField = false;
         for (int ap = 0; ap < airportCount(s); ap++) {
@@ -6108,8 +6190,8 @@ static void simView(const Sim &s0, View &v) {
         q.z = c[2];
         q.a[0] = bx_; q.a[1] = by_; q.a[2] = tx; q.a[3] = ty;
         q.r = len;
-        q.ya = (int16_t)(fminf(by_, ty) - len * 0.4f);
-        q.yb = (int16_t)(fmaxf(by_, ty) + len * 0.4f);
+        q.ya = (int16_t)fmaxf(-2000, fminf(by_, ty) - len * 0.4f);  // a tree beside the camera can reach far off screen
+        q.yb = (int16_t)fminf(H + 2000, fmaxf(by_, ty) + len * 0.4f);
         push(q);
       }
   }
@@ -6432,7 +6514,11 @@ static void simView(const Sim &s0, View &v) {
     snprintf(v.vs, sizeof v.vs, "VS ---");
   }
   bool ground = s.phase == P_ROLLOUT || s.phase == P_TAXI || s.phase == P_PARKING;
-  if (s.phase == P_PUSHBACK) snprintf(v.gate, sizeof v.gate, "TO RUNWAY");
+  if (s.phase == P_PUSHBACK && s.pb == 0 && radioTalks(s) && s.pax > 1) {
+    const int on = (int)fminf(s.pax, s.pax * s.boardT / 9);
+    if (on < s.pax) snprintf(v.gate, sizeof v.gate, "BOARDING %d/%d", on, s.pax);
+    else snprintf(v.gate, sizeof v.gate, "DOORS CLOSED");
+  } else if (s.phase == P_PUSHBACK) snprintf(v.gate, sizeof v.gate, "TO RUNWAY");
   else if (ground) snprintf(v.gate, sizeof v.gate, "TO GATE");
   else if (s.longHaul) snprintf(v.gate, sizeof v.gate, "%s %dKM", HAUL_LANDS[haulLocation(s, destAirport(s))].city, (int)fmaxf(0, haulToGo(s) / 1000));
   else if (s.gate < NG) snprintf(v.gate, sizeof v.gate, "GATE %d/%d", s.gate + 1, NG);
@@ -6582,6 +6668,23 @@ static void simView(const Sim &s0, View &v) {
     snprintf(v.end3, sizeof v.end3, "%s", s.phase == P_PARKED ? "PUSHBACK NEXT" : "RESTARTING AT RUNWAY");
   } else if (s.phase == P_PARKED && s.ap == 1) snprintf(v.end3, sizeof v.end3, "RETURN FLIGHT NEXT");
   else snprintf(v.end3, sizeof v.end3, "SCORE %d  BEST %d", s.score, s.best);
+  v.report[0][0] = 0;
+  if (s.phase == P_PARKED && (s.mode == ROUTE || s.mode == FREEPLAY) && !s.onStrip && !s.onWater && !s.onCarrier && s.tdVs < 0) {
+    auto place = [&](int ap, char *out, size_t size) {
+      const char *name = s.longHaul ? HAUL_LANDS[haulLocation(s, ap)].city : AIRPORT_LAYOUTS[ap].name;
+      snprintf(out, size, "%.*s", (int)strcspn(name, " "), name);
+    };
+    char from[16], to[16];
+    place(s.fromAp, from, sizeof from);
+    place(s.ap, to, sizeof to);
+    const int minutes = (int)s.haulTime / 60, seconds = (int)s.haulTime % 60;
+    const char *touch = s.tdVs > -0.6f ? "BUTTER" : s.tdVs > -1.5f ? "SMOOTH" : s.tdVs > -2.5f ? "FIRM" : "HARD";
+    snprintf(v.report[0], sizeof v.report[0], "%s - %s", from, to);
+    snprintf(v.report[1], sizeof v.report[1], "TIME %d:%02d   %d PASSENGERS", minutes, seconds, s.pax);
+    snprintf(v.report[2], sizeof v.report[2], "LANDING %.1f M/S  %s", s.tdVs, touch);
+    snprintf(v.report[3], sizeof v.report[3], "FUEL USED %d%%   COMFORT %d%%", (int)lroundf(fmaxf(0, s.fuelStart - s.fuel) * 100), (int)s.comfort);
+    v.reportStars = 1 + (s.tdVs > -2.5f && s.comfort >= 60) + (s.tdVs > -1.5f && s.comfort >= 80);
+  }
   if (s.mode == MISSION) {
     snprintf(v.end1, sizeof v.end1, "%s", s.res1[0] ? s.res1 : "FAILED");
     snprintf(v.end2, sizeof v.end2, "%s", s.res1[0] ? s.res2 : (s.flash ? s.flash : ""));
@@ -7037,6 +7140,7 @@ static void drawExtraReview(Strip &st, const Sim &s) {
   }
 }
 
+static void outlineRect(Strip &s, int x, int y, int w, int h, int t, uint16_t c);
 // The airport layout in 1/64 m for the ground pass.
 struct AirportGround {
   int32_t inner, outer, taxi, apronSouth, apronNorth, apronEast, corner, gateStart, gateEnd, pitch, leadWest, leadEast, east;
@@ -7632,7 +7736,20 @@ static void drawSim(Strip &st, const View &v, bool photoQuality = false) {
   }
   if (!flightDeck && !v.hood) drawMinimap(st, v);
 
-  if (over) {
+  if (over && v.report[0][0]) {  // flight report card
+    fillRect(st, 20, 52, 280, 146, RGB(10, 18, 28));
+    outlineRect(st, 20, 52, 280, 146, 1, RGB(90, 120, 150));
+    text(st, (W - textW("FLIGHT REPORT", 2)) / 2, 58, "FLIGHT REPORT", 2, C_GREEN);
+    text(st, (W - textW(v.report[0], 2)) / 2, 80, v.report[0], 2, C_WHITE);
+    for (int i = 1; i < 4; i++) text(st, (W - textW(v.report[i], 1)) / 2, 91 + i * 13, v.report[i], 1, C_WHITE);
+    for (int i = 0; i < 3; i++) {  // stars
+      const int x = CX - 30 + i * 30, y = 160;
+      const uint16_t c = i < v.reportStars ? C_YELLOW : RGB(60, 66, 74);
+      fillTri(st, x, y - 8, x - 7, y + 6, x + 7, y + 6, c);
+      fillTri(st, x - 8, y - 2, x + 8, y - 2, x, y + 9, c);
+    }
+    text(st, (W - textW(v.end3, 1)) / 2, 182, v.end3, 1, C_YELLOW);
+  } else if (over) {
     bool ok = s.phase == P_PARKED;
     fillRect(st, 20, 72, 280, 96, C_BLACK);
     text(st, (W - textW(v.end1, 3)) / 2, 82, v.end1, 3, ok ? C_GREEN : C_RED);
@@ -7643,6 +7760,10 @@ static void drawSim(Strip &st, const View &v, bool photoQuality = false) {
     textO(st, (W - textW(s.flash, scale)) / 2, v.instr ? 77 : s.talkText[0] ? 92 : 52, s.flash, scale, s.flashGood ? C_GREEN : C_RED);
   }
   drawExtraReview(st, s);
+  if (const float fade = hypoxia(s)) {  // short of oxygen: the picture closes in
+    const int k = (int)(fade * 26);
+    for (int i = 0; i < W * STRIP; i++) st.buf[i] = blend565(st.buf[i], C_BLACK, k);
+  }
   profHud += PROF_T() - t2;
 }
 

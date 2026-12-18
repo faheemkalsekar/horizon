@@ -25,8 +25,12 @@ Hold the board level at startup. Tap BOOT for the aircraft menu, tap to move thr
 
 **Long haul** (mode menu) crosses the sea to another country in 10-15 minutes. Take off, keep the board level and the autopilot climbs, cruises and descends; tilt to take over, and fly the landing yourself.
 
+Each country has its own weather, so you can leave in sunshine and land in rain or a crosswind. ATC warns of chop over the sea, and cloud decks are thick enough to climb through. At night, towns light up below you.
+
+Passengers board before pushback, and turbulence and hard landings cost comfort. At the stand, a flight report shows the route, time, passengers, landing rate, fuel used and comfort, with up to three stars.
+
 In the pause menu, SKIP TAXI jumps from the stand to the runway, or from the runway to the stand. In the 5 KM map mode a purple line shows the route to the airport you are heading for, in every mode.
 
-**Emergencies** (EMERG in the mode menu) happen in freeplay and long haul: engine fire, stuck gear or dead instruments. Hold BOOT to reach the control that deals with it, then hold again to use it.
+**Emergencies** (EMERG in the mode menu) happen in freeplay and long haul: engine fire, stuck gear, dead instruments, lost hydraulics (no flaps until you lower them on the alternate system, so land faster), lost cabin pressure (masks on and descend below 10,000 ft before the crew passes out) or a bird strike just after takeoff (shut the engine down before it catches fire). Hold BOOT to reach the control that deals with it, then hold again to use it.
 
 The `case/` directory contains the printable enclosure and its generator. The `tools/` directory contains the desktop renderer and clock sync script.

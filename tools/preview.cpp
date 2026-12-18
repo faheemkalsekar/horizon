@@ -82,9 +82,12 @@ int main() {
       else if (sim.phase == P_AIR && sim.gate < NG) fly(sim.g[sim.gate].x, sim.g[sim.gate].y, sim.g[sim.gate].z, r, p);
       else if (sim.phase == P_AIR) {
         float dist = (ty - sim.y) * dir + 200;
-        float lookahead = fmaxf(250, sim.v * 5);
+        float lookahead = fmaxf(500, sim.v * 8);  // a gentle intercept of the centreline
         fly(tx, sim.y + dir * lookahead, fmaxf(0, dist * 0.052f) - 3, r, p);
-        if (sim.h < 15) r = -sim.bank * RAD * 0.5f;              // wings level near the ground
+        if (sim.h < 15) {  // near the ground: small banks only, still lining up with the centreline
+          float want = fmaxf(-0.35f, fminf(0.35f, wrapPi(atan2f(tx - sim.x, dir * 300.0f) - sim.yaw) * 2));
+          r = (want - sim.bank) * RAD * 0.5f;
+        }
         if (sim.h < 6) p = (-1.0f * DEG - sim.pitch) * RAD * 2;  // flare
       } else if (sim.phase == P_ROLLOUT) {  // hold the centreline
         float ox, oy;

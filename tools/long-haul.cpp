@@ -25,7 +25,8 @@ static void save(const char *name) {
 int main(int argc, char **argv) {
   const int plane = argc > 1 ? atoi(argv[1]) : 0;
   const bool quiet = argc > 3;
-  s.mode = ROUTE; s.longHaul = true; s.plane = plane; s.rng = argc > 2 ? atoi(argv[2]) : 1234; s.tod = 0.35f; s.wxChoice = 1;
+  s.mode = ROUTE; s.longHaul = true; s.plane = plane; s.rng = argc > 2 ? atoi(argv[2]) : 1234; s.tod = 0.35f;
+  s.wxChoice = getenv("WX") ? atoi(getenv("WX")) : 1;  // WX=0: random weather at both ends
   simReset(s);
   printf("%s: %s to %s, %.0f km at %.0f m\n", PLANES[plane].name, HAUL_LANDS[s.homeLand].city, HAUL_LANDS[s.awayLand].city,
          s.airports[1].y / 1000, s.haulCruise);
@@ -37,6 +38,7 @@ int main(int argc, char **argv) {
     int way = 0, calls = 0, shots = 0;
     char last[150] = "";
     Phase before = s.phase;
+    float lastX = s.x, lastY = s.y;
     for (; t < 1500 && s.phase != P_CRASHED && !(t > 5 && s.phase == P_PARKED); t += 0.02f) {
       float roll = 0, pitch = 0, tx, ty;
       int dir;
@@ -49,8 +51,10 @@ int main(int argc, char **argv) {
         if (landing && s.h < 9) want = -0.012f;
         if (landing || s.h < 160) {
           pitch = (want - s.pitch) * RAD * 2; pitch += pitch > 0 ? 3 : -3;
-          float heading = (dir > 0 ? 0 : (float)M_PI) + (landing ? atan2f((tx - s.x) * dir, 500) : 0);
-          roll = (fmaxf(-0.3f, fminf(0.3f, wrapPi(heading - s.yaw) * 1.5f)) - s.bank) * RAD * 0.6f; roll += roll > 0 ? 3 : -3;
+          // steer the ground track, not the nose, so a crosswind is crabbed into
+          float track = (dir > 0 ? 0 : (float)M_PI) + (landing ? atan2f((tx - s.x) * dir, 500) : 0);
+          float moved = atan2f(s.x - lastX, s.y - lastY), drift = hypotf(s.x - lastX, s.y - lastY) > 0.1f ? wrapPi(moved - s.yaw) : 0;
+          roll = (fmaxf(-0.3f, fminf(0.3f, wrapPi(track - drift - s.yaw) * 1.5f)) - s.bank) * RAD * 0.6f; roll += roll > 0 ? 3 : -3;
         }
       } else if (s.phase == P_ROLLOUT) {
         roll = fmaxf(-43, fminf(43, wrapPi(atan2f(s.airports[s.ap].x - s.x, dir * 150) - s.yaw) * 300));
@@ -74,6 +78,7 @@ int main(int argc, char **argv) {
       before = s.phase;
       if (failure && !leg && s.phase == P_AIR && airborne > 300 && airborne < 300.03f) failureStart(s, failure);
       if (s.emergT > 10) failureHandle(s);
+      lastX = s.x; lastY = s.y;
       uint8_t side = s.landSide;
       simStep(s, roll, pitch, 0.02f);
       if (s.phase == P_AIR) { airborne += 0.02f; top = fmaxf(top, s.h); }

@@ -1996,10 +1996,10 @@ void loop() {
       case 'c': bootAction(false); break;
       case 'e': bootAction(true); break;
       case 'f': {  // test: next failure
-        static uint8_t kind = FAIL_FIRE;
+        static uint8_t next = 0;
         sim.emerg = FAIL_NONE;
-        failureStart(sim, kind);
-        kind = kind == FAIL_DISPLAY ? FAIL_FIRE : kind + 1;
+        failureStart(sim, FAILURE_KINDS[next]);
+        next = (next + 1) % sizeof FAILURE_KINDS;
         break;
       }
       case 'L': {

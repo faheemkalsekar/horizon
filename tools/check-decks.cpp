@@ -48,6 +48,45 @@ static void checkFailures(int plane) {
       }
     }
   }
+  // hydraulics: no flaps until alternate flaps, then half
+  if (failurePossible(sim, FAIL_HYDRAULIC))
+    for (int handled = 0; handled < 2; ++handled) {
+      airborne(plane, -3000, 120);
+      failureStart(sim, FAIL_HYDRAULIC);
+      if (handled) failureHandle(sim);
+      sim.v = PLANES[plane].approach; sim.vs = -2;
+      for (int i = 0; i < 200; ++i) updateWingControls(sim, 0.02f);
+      expect(handled ? fabsf(sim.flaps - 0.5f) < 0.02f : sim.flaps < 0.01f, handled ? "  alternate flaps: half flap" : "  ignored: flaps stay up");
+    }
+  // cabin pressure: masks and down below 3,000 m, or the crew passes out
+  airborne(plane, -9000, 5000);
+  if (failurePossible(sim, FAIL_PRESSURE))
+    for (int handled = 0; handled < 2; ++handled) {
+      airborne(plane, -9000, 5000);
+      failureStart(sim, FAIL_PRESSURE);
+      expect(sim.emerg == FAIL_PRESSURE, failureControl(sim));
+      if (handled) {
+        failureHandle(sim);
+        sim.h = 2500;
+        simStep(sim, 0, 0, 0.02f);
+        expect(sim.emerg == FAIL_NONE && sim.phase == P_AIR, "  masks on, below 3,000 m: safe");
+      } else {
+        float faded = 0;
+        for (int i = 0; i < 80 * 50 && sim.phase == P_AIR; ++i) { sim.h = 5000; simStep(sim, 0, 0, 0.02f); faded = fmaxf(faded, hypoxia(sim)); }
+        expect(faded > 0.5f && sim.phase == P_CRASHED, "  ignored: vision fades, crew passes out");
+      }
+    }
+  // bird strike in the climb: shut the engine down or it catches fire
+  airborne(plane, -6000, 300);
+  if (failurePossible(sim, FAIL_BIRD))
+    for (int handled = 0; handled < 2; ++handled) {
+      airborne(plane, -6000, 300);
+      failureStart(sim, FAIL_BIRD);
+      expect(sim.emerg == FAIL_BIRD && oneEngine(sim), failureControl(sim));
+      if (handled) failureHandle(sim);
+      for (int i = 0; i < (BIRD_FIRE + 3) * 50 && sim.phase == P_AIR; ++i) { sim.h = fmaxf(sim.h, 300); sim.heliAlt = fmaxf(sim.heliAlt, 300); simStep(sim, 0, 0, 0.02f); }
+      expect(handled ? sim.emerg == FAIL_ENGINE : sim.emerg == FAIL_FIRE, handled ? "  shut down: flies on one engine" : "  ignored: engine catches fire");
+    }
 }
 
 int main() {

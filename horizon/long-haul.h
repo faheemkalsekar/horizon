@@ -45,6 +45,9 @@ static constexpr const char *CALL_CENTRE =
 static constexpr const char *CALL_LEVEL =
     ">$F CENTRE, $C, MAINTAINING $L."
     "|<$C, ROGER, REPORT OCEANIC BOUNDARY.";
+static constexpr const char *CALL_CHOP =
+    "<$C, RIDE REPORTS OF MODERATE CHOP AHEAD AT YOUR LEVEL FOR ABOUT 50 MILES."
+    "|>ROGER, SEATBELT SIGN ON, $C.";
 static constexpr const char *CALL_OCEAN =
     ">$C, OCEANIC BOUNDARY, MAINTAINING $L, ESTIMATING $D IN $E MINUTES."
     "|<$C, $D CENTRE, POSITION COPIED. NO REPORTED TRAFFIC.";
@@ -271,10 +274,38 @@ struct CloudNoise {
 static void haulWorld(Sim &s, uint8_t side) {
   s.landSide = side;
   s.location = side ? s.awayLand : s.homeLand;
+  s.weather = side ? s.awayWeather : s.homeWeather;  // each country has its own weather
+  s.wind = side ? s.awayWind : s.homeWind;
+  refreshWeatherCells(s);
   uint32_t kept = s.rng;
   s.rng = s.seed ^ (side ? 0x51AB37u : 0x1C6E5u);
   worldInit(s);
   s.rng = kept;
+}
+
+// Weather for the far country, and the chop over the sea. Called once per trip.
+static void haulWeather(Sim &s) {
+  uint32_t r = s.seed * 2654435761u + 77;
+  s.homeWeather = s.weather;
+  s.homeWind = s.wind;
+  static const uint8_t BAG[] = {WX_CLEAR, WX_CLEAR, WX_CLOUDY, WX_CLOUDY, WX_RAIN, WX_WINDY, WX_WINDY, WX_OVERCAST, WX_STORM};
+  s.awayWeather = s.wxChoice ? s.weather : BAG[r % sizeof BAG];
+  r = r * 1103515245u + 12345;
+  const float side = (r >> 8 & 1) ? 1 : -1;
+  s.awayWind = s.awayWeather == WX_WINDY ? side * (5 + (r >> 9) % 5) : s.awayWeather == WX_RAIN || s.awayWeather == WX_STORM ? side * (2 + (r >> 9) % 4) : 0;
+  r = r * 1103515245u + 12345;
+  const float span = s.airports[1].y;
+  s.chop = (r >> 4) % 5 == 0 ? 0 : 0.5f + ((r >> 8) % 100) / 120.0f;  // most crossings have some
+  s.chopStart = span * (0.3f + ((r >> 16) % 100) / 500.0f);
+  s.chopEnd = s.chopStart + 7000 + ((r >> 20) % 8000);
+  s.chopCalled = false;
+}
+static float haulChop(const Sim &s) {  // turbulence strength here
+  if (!s.longHaul || !s.chop || s.h < 4000) return 0;
+  const float y = s.leg ? s.airports[1].y - s.y : s.y, edge = 2500;
+  if (y < s.chopStart - edge || y > s.chopEnd + edge) return 0;
+  const float in = fminf(1, fminf(y - s.chopStart + edge, s.chopEnd + edge - y) / edge);
+  return s.chop * in;
 }
 
 // Height the flight plan wants here, and how steeply it is falling.
@@ -324,6 +355,10 @@ static void radioFlight(Sim &s) {
   } else if (s.talk == TALK_LEVEL && quiet) {
     s.talk = TALK_OCEAN;
     radioSay(s, CALL_OCEAN);
+  } else if (s.chop && !s.chopCalled && quiet && s.talk >= TALK_CENTRE && s.h > 4000 &&
+             (s.leg ? s.airports[1].y - s.y : s.y) > s.chopStart - 15000) {
+    s.chopCalled = true;
+    radioSay(s, CALL_CHOP);
   } else if (s.talk == TALK_DESCENT && quiet && (s.h < 4300 || toGo < 30000)) {
     s.talk = TALK_APPROACH;
     s.talkAirport = destAirport(s);
