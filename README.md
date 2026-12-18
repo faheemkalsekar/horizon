@@ -25,6 +25,8 @@ Hold the board level at startup. Tap BOOT for the aircraft menu, tap to move thr
 
 **Long haul** (mode menu) crosses the sea to another country in 10-15 minutes. Take off, keep the board level and the autopilot climbs, cruises and descends; tilt to take over, and fly the landing yourself.
 
+In the 5 KM map mode a purple line shows the route to the airport you are heading for, in every mode.
+
 **Emergencies** (EMERG in the mode menu) happen in freeplay and long haul: engine fire, stuck gear or dead instruments. Hold BOOT to reach the control that deals with it, then hold again to use it.
 
 The `case/` directory contains the printable enclosure and its generator. The `tools/` directory contains the desktop renderer and clock sync script.

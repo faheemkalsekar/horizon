@@ -6664,6 +6664,30 @@ static void drawSprite(Strip &st, const Spr &q) {
   }
 }
 
+// Runway the purple route on the 5 km map leads to: the flight computer's runway, the divert airport in an
+// emergency, the mode's destination, or in freeplay the nearest airport. Gives the threshold, direction and length.
+static float routeRunway(const Sim &s, float &x, float &y, int &dir) {
+  auto nearerEnd = [&](int ap) {
+    const Airport &a = s.airports[ap];
+    dir = s.y < a.y + RWY_LEN / 2 ? 1 : -1;
+    x = a.x;
+    y = a.y + (dir < 0 ? RWY_LEN : 0);
+  };
+  if (s.deckRunway) { deckThreshold(s, x, y, dir); return RWY_LEN; }
+  if (s.emerg && s.divert >= 0 && s.divert < airportCount(s) && !s.longHaul) { nearerEnd(s.divert); return RWY_LEN; }
+  if (s.mode == FREEPLAY && s.jobTo < 0) {
+    int best = s.landClr >= 0 ? s.landClr : 0;
+    for (int ap = 0; s.landClr < 0 && ap < airportCount(s); ap++)
+      if (hypotf(s.airports[ap].x - s.x, s.airports[ap].y + RWY_LEN / 2 - s.y) <
+          hypotf(s.airports[best].x - s.x, s.airports[best].y + RWY_LEN / 2 - s.y)) best = ap;
+    nearerEnd(best);
+    return RWY_LEN;
+  }
+  if (s.mode == FREEPLAY) { nearerEnd(s.jobTo); return RWY_LEN; }
+  legDest(s, x, y, dir);
+  return missionIs(s, M_BUSH) ? STRIP_LEN : RWY_LEN;
+}
+
 static void drawMinimap(Strip &st, const View &v, int MX = W - 86, int MY = H - 86, int MS = 80) {
   constexpr int pad = 5;
   if (MY + MS + 1 < st.y0 || MY - 1 >= st.y0 + STRIP) return;
@@ -6760,6 +6784,36 @@ static void drawMinimap(Strip &st, const View &v, int MX = W - 86, int MY = H - 
       float west = a.x + RWY2_X;
       if (!local) west = fminf(west, a.x - 2 / (s.mapK * (MS - 2 * pad)));
       runway(west, a.y, RWY_LEN, color, 1);
+    }
+  }
+  if (local && (s.phase == P_AIR || s.phase == P_TAKEOFF)) {  // purple route: gates, final approach fix, runway
+    float rx, ry;
+    int dir;
+    const float length = routeRunway(s, rx, ry, dir);
+    float wx[NG + 4], wy[NG + 4];
+    int n = 0;
+    wx[n] = s.x; wy[n++] = s.y;
+    for (int i = s.gate; i < NG; i++) { wx[n] = s.g[i].x; wy[n++] = s.g[i].y; }
+    const float along = (ry - wy[n - 1]) * dir, side = fabsf(rx - wx[n - 1]);
+    if (along > 4000 || along < 0 || side > 300 + along * 0.2f) { wx[n] = rx; wy[n++] = ry - dir * 4000; }
+    wx[n] = rx; wy[n++] = ry;
+    wx[n] = rx; wy[n++] = ry + dir * length;
+    const float left = MX + 2, right = MX + MS - 3, top = MY + 2, bottom = MY + MS - 3;
+    for (int i = 1; i < n; i++) {
+      float x0, y0, x1, y1;
+      P(wx[i - 1], wy[i - 1], x0, y0);
+      P(wx[i], wy[i], x1, y1);
+      // clip the leg to the map
+      float t0 = 0, t1 = 1;
+      const float dx = x1 - x0, dy = y1 - y0, edge[4][2] = {{-dx, x0 - left}, {dx, right - x0}, {-dy, y0 - top}, {dy, bottom - y0}};
+      bool shown = true;
+      for (const auto &e : edge) {
+        if (e[0] == 0) { if (e[1] < 0) shown = false; continue; }
+        const float r = e[1] / e[0];
+        if (e[0] < 0) t0 = fmaxf(t0, r); else t1 = fminf(t1, r);
+      }
+      if (shown && t0 < t1)
+        thickLine(st, x0 + dx * t0, y0 + dy * t0, x0 + dx * t1, y0 + dy * t1, 2, RGB(214, 80, 255));
     }
   }
   for (int i = s.gate; i < NG; i++) {
