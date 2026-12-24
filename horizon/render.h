@@ -650,7 +650,7 @@ static const MissionInfo MISSIONS[MISSION_COUNT] = {
     {"MOVING GATES", "THE GATES SLIDE SIDEWAYS - CATCH THEM"},
     {"TIMED EMERGENCY", "ONE ENGINE OUT: LAND WITHIN 3 MINUTES"},
     {"DAILY CHALLENGE", "LAND FOR DAILY REWARDS"},
-    {"AEROBATICS", "ROLL, KNIFE EDGE, INVERTED, 360 TURN"},
+    {"AEROBATICS", "ROLL, KNIFE EDGE, INVERTED, 360 TURN, LOOP"},
     {"AIR RACE", "RACE 3 AI PLANES ROUND THE GATES"},
     {"CARRIER LANDING", "CATCH THE WIRE ON A MOVING SHIP"},
     {"LESSON 1: TAKEOFF", "FLIGHT SCHOOL: TAKE OFF AND CLIMB"},
@@ -838,7 +838,10 @@ struct Sim {
   bool hikerFound;
   // AEROBATICS: figures done (bit 0 roll, 1 knife edge, 2 inverted, 3 360 turn), progress, height at the start
   uint8_t aeroMask;
-  float rollAcc, turnAcc, edgeT, invT, aeroH0[4], aeroScore, lastBank, lastYaw;
+  float rollAcc, turnAcc, edgeT, invT, aeroH0[5], aeroScore, lastBank, lastYaw;
+  float loopAcc, pullRate;  // pitch pulled through so far (a loop is 360 degrees) and the current pull, rad/s
+  bool viewFlip;            // chase camera: past vertical, so it follows over the top instead of snapping round
+  float viewRoll;           // chase camera: roll still to unwind after a half loop or split-S
   // AIR RACE: three AI racers along the gate path (distance travelled, speed, type)
   float racerD[3], racerV[3];
   uint8_t racerType[3];
@@ -1897,7 +1900,7 @@ static void missionStart(Sim &s) {
       placeAir(s, 4000, -6000, 600, 0.3f, pl.cruise);
       s.lastBank = s.bank;
       s.lastYaw = s.yaw;
-      for (int i = 0; i < 4; i++) s.aeroH0[i] = s.h;
+      for (float &alt : s.aeroH0) alt = s.h;
       break;
     }
     case M_RACE: {  // the gate course, three racers alongside
@@ -3499,6 +3502,7 @@ static void simStep(Sim &s, float inR, float inP, float dt) {
     if (missionIs(s, M_PARABOLA)) s.extra.metric = L / g;
     float cp = cosf(s.pitch), cb = cosf(s.bank), sb = sinf(s.bank);
     float q = (L * cb - g * cp) / s.v;
+    s.pullRate = (L - g * cp * cb) / s.v;  // about the wings, whichever way up
     float stall = plane.rotate - 8 - 6 * s.gear + (s.emerg == FAIL_HYDRAULIC ? 6 : s.emerg == FAIL_HYD_ALT ? 3 : 0);
     if (missionIs(s, M_FLAPS)) stall -= 8 * s.extra.setting;  // flaps come out with the gear: slower stall
     if (s.v < stall) {
@@ -3689,7 +3693,29 @@ static void simStep(Sim &s, float inR, float inP, float dt) {
     }
     return;
   }
-  if (s.pitch > 80 * DEG) s.pitch = 80 * DEG; else if (s.pitch < -80 * DEG) s.pitch = -80 * DEG;
+  if (s.phase == P_AIR && s.plane != HELICOPTER) {
+    // Loops: past vertical the same attitude is written from the opposite heading (inverted, coming back down),
+    // so pitch stays within +-90 degrees and everything that reads heading or bank keeps working.
+    if (fabsf(s.pitch) > (float)M_PI / 2) {
+      s.pitch = (s.pitch > 0 ? (float)M_PI : -(float)M_PI) - s.pitch;
+      s.yaw = wrapPi(s.yaw + (float)M_PI);
+      s.bank = wrapPi(s.bank + (float)M_PI);
+      s.lastYaw = wrapPi(s.lastYaw + (float)M_PI);
+      s.lastBank = wrapPi(s.lastBank + (float)M_PI);
+      s.viewFlip = !s.viewFlip;
+    }
+    if (s.viewFlip && fabsf(s.bank) < 60 * DEG) {  // upright again on the new heading: the camera rolls level
+      s.viewFlip = false;
+      s.viewRoll = wrapPi(s.viewRoll + (float)M_PI);
+    }
+  } else {
+    if (s.pitch > 80 * DEG) s.pitch = 80 * DEG; else if (s.pitch < -80 * DEG) s.pitch = -80 * DEG;
+    s.viewFlip = false;
+  }
+  if (s.viewRoll != 0) {
+    const float turn = 3 * dt;
+    s.viewRoll = fabsf(s.viewRoll) <= turn ? 0 : s.viewRoll - (s.viewRoll > 0 ? turn : -turn);
+  }
 
   float px = s.x, py = s.y, cp = cosf(s.pitch), sp = sinf(s.pitch);
   const float ground = s.longHaul ? airspeedGain(s.h) : 1;
@@ -3894,10 +3920,10 @@ static void simStep(Sim &s, float inR, float inP, float dt) {
     s.lastBank = s.bank;
     s.lastYaw = s.yaw;
     float ab = fabsf(s.bank);
-    auto done = [&](int bit, const char *name) {
+    auto done = [&](int bit, const char *name, float perMetre = 2) {
       if (!inBox || (s.aeroMask & (1 << bit))) return;
       s.aeroMask |= 1 << bit;
-      float pts = fmaxf(0, 100 - fabsf(s.h - s.aeroH0[bit]) * 2);  // clean = no height lost or gained
+      float pts = fmaxf(0, 100 - fabsf(s.h - s.aeroH0[bit]) * perMetre);  // clean = no height lost or gained
       s.aeroScore += pts;
       char b[24];
       snprintf(b, sizeof b, "%s %d", name, (int)pts);
@@ -3913,15 +3939,24 @@ static void simStep(Sim &s, float inR, float inP, float dt) {
     else { s.invT = 0; s.aeroH0[2] = s.h; }
     if (ab > 45 * DEG && ab < 110 * DEG) { s.turnAcc += dyaw; if (fabsf(s.turnAcc) > 2 * (float)M_PI) done(3, "360 TURN"); }
     else { s.turnAcc = 0; s.aeroH0[3] = s.h; }
+    // loop: keep pulling with the wings level (or level inverted) until the nose has come all the way round
+    if (fabsf(sinf(s.bank)) > 0.6f) s.loopAcc = 0;
+    else if (s.pullRate > 0) s.loopAcc += s.pullRate * dt;
+    else s.loopAcc = fmaxf(0, s.loopAcc - dt);
+    if (s.loopAcc < 0.3f) s.aeroH0[4] = s.h;
+    if (!show && s.loopAcc > 2 * (float)M_PI * 0.95f) done(4, "LOOP", 0.4f);  // a loop is hundreds of metres tall: ending near the entry height is the skill
+    const int all = show ? 15 : 31;
     if (!inBox) {
-      s.rollAcc = s.turnAcc = s.edgeT = s.invT = 0;
+      s.rollAcc = s.turnAcc = s.edgeT = s.invT = s.loopAcc = 0;
       for (float &alt : s.aeroH0) alt = s.h;
     }
-    if (s.aeroMask == 15 || s.mtime > (show ? SHOW_LIMIT : 240)) {
+    if ((s.aeroMask & all) == all || s.mtime > (show ? SHOW_LIMIT : 300)) {
       char b[44];
       s.score = (int)s.aeroScore;
-      snprintf(b, sizeof b, "SCORE %d / 400", s.score);
-      missionEnd(s, s.aeroMask == 15, s.score >= 320 ? 3 : s.score >= 220 ? 2 : 1, s.aeroMask == 15 ? b : "OUT OF TIME");
+      const int full = show ? 400 : 500;
+      snprintf(b, sizeof b, "SCORE %d / %d", s.score, full);
+      missionEnd(s, (s.aeroMask & all) == all, s.score >= full * 4 / 5 ? 3 : s.score >= full * 11 / 20 ? 2 : 1,
+                 (s.aeroMask & all) == all ? b : "OUT OF TIME");
       return;
     }
   }
@@ -4503,6 +4538,7 @@ static const Sim &replaySim(const Sim &s0) {
   if (s0.director && i0 * 0.1f < s0.directorCut && i1 * 0.1f >= s0.directorCut) i1 = i0;
   const Sim::Rec &a = s0.rec[(s0.recHead - s0.recN + i0 + 400) % 200], &b = s0.rec[(s0.recHead - s0.recN + i1 + 400) % 200];
   t.x = a.x + (b.x - a.x) * f; t.y = a.y + (b.y - a.y) * f; t.h = a.h + (b.h - a.h) * f;
+  if (fabsf(wrapPi(b.yaw - a.yaw)) > 2 && fabsf(wrapPi(b.bank - a.bank)) > 2) f = f < 0.5f ? 0 : 1;  // went over the top between samples
   t.yaw = a.yaw + wrapPi(b.yaw - a.yaw) * f;
   t.pitch = a.pitch + (b.pitch - a.pitch) * f;
   t.bank = a.bank + wrapPi(b.bank - a.bank) * f;
@@ -4585,8 +4621,10 @@ static void simView(const Sim &s0, View &v) {
   } else {
     // Chase: behind and above along the flight path, wings-level camera so you see the plane bank.
     float dist = s.cam == CAM_CHASE ? 52 : 120, up = s.cam == CAM_CHASE ? 13 : 32;
-    float cpitch = s.pitch * 0.85f;
-    float cameraYaw = s.yaw + s.camOrbit;
+    // past vertical the camera keeps following round the loop: pitch carried beyond 90 degrees on the old heading
+    const float fullPitch = s.viewFlip ? (float)M_PI - s.pitch : s.pitch;
+    float cpitch = fullPitch - 0.075f * sinf(2 * fullPitch);  // 0.85 of the pitch near level, in step again when inverted
+    float cameraYaw = (s.viewFlip ? s.yaw - (float)M_PI : s.yaw) + s.camOrbit;
     float back[3] = {sinf(cameraYaw) * cosf(cpitch), cosf(cameraYaw) * cosf(cpitch), sinf(cpitch)};
     dist *= fmaxf(plane.length, plane.span) * (s.plane == HELICOPTER ? 0.4f : s.plane == GLIDER ? 0.55f : 1);
     up *= plane.height;
@@ -4596,7 +4634,32 @@ static void simView(const Sim &s0, View &v) {
     if (ez < 1.5f) ez = 1.5f;
     // aim a little above the plane so it sits just below the screen centre
     float tx = s.x - ex, ty = s.y - ey, tz = s.h + 4 + up * 0.35f - ez;
-    attitudeBasis(atan2f(tx, ty) + shake, atan2f(tz, hypotf(tx, ty)) + shake2, 0, F, R, U);
+    const float steep = fminf(1, fmaxf(0, (fabsf(s.pitch) * RAD - 45) / 30));
+    if (!s.viewFlip && s.viewRoll == 0 && steep == 0) {
+      attitudeBasis(atan2f(tx, ty) + shake, atan2f(tz, hypotf(tx, ty)) + shake2, 0, F, R, U);
+    } else {
+      // Steep or inverted: a wings-level camera would snap round as it passes under the aircraft, so its "up"
+      // leans with the loop instead (blended in from 45 degrees of pitch).
+      const float blend = s.viewFlip || s.viewRoll != 0 ? 1 : steep * steep * (3 - 2 * steep);
+      float hint[3] = {-sinf(fullPitch) * sinf(cameraYaw) * blend, -sinf(fullPitch) * cosf(cameraYaw) * blend,
+                       1 - blend + cosf(fullPitch) * blend};
+      const float tl = sqrtf(tx * tx + ty * ty + tz * tz);
+      F[0] = tx / tl; F[1] = ty / tl; F[2] = tz / tl;
+      auto cross = [](const float *a, const float *b, float *out) {
+        out[0] = a[1] * b[2] - a[2] * b[1]; out[1] = a[2] * b[0] - a[0] * b[2]; out[2] = a[0] * b[1] - a[1] * b[0];
+      };
+      cross(F, hint, R);
+      float rl = sqrtf(R[0] * R[0] + R[1] * R[1] + R[2] * R[2]);
+      if (rl < 1e-3f) { R[0] = cosf(cameraYaw); R[1] = -sinf(cameraYaw); R[2] = 0; rl = 1; }
+      for (float &c : R) c /= rl;
+      cross(R, F, U);
+      const float ca = cosf(s.viewRoll), sa = sinf(s.viewRoll);
+      for (int k = 0; k < 3; k++) {
+        const float r0 = R[k], u0 = U[k];
+        R[k] = r0 * ca + u0 * sa;
+        U[k] = u0 * ca - r0 * sa;
+      }
+    }
   }
   for (int i = 0; i < 3; i++) {
     v.F[i] = lroundf(F[i] * 256);
@@ -6714,8 +6777,10 @@ static void simView(const Sim &s0, View &v) {
           snprintf(v.hint, sizeof v.hint, "BANK %d/90  HOLD %.1F/3S", bank, s.edgeT);
         else if (!(s.aeroMask & 4))
           snprintf(v.hint, sizeof v.hint, "BANK %d/180  HOLD %.1F/3S", bank, s.invT);
-        else
+        else if (!(s.aeroMask & 8))
           snprintf(v.hint, sizeof v.hint, "BANK 55  TURN %d/360", (int)(fabsf(s.turnAcc) / DEG));
+        else
+          snprintf(v.hint, sizeof v.hint, "WINGS LEVEL  PULL  LOOP %d/360", (int)(s.loopAcc / DEG));
         break;
       }
       case M_RACE: {
