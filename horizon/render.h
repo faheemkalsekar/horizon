@@ -601,7 +601,9 @@ constexpr int BUSH_LIVERY = LIVERY_COUNT - 1;
 
 struct Airport { float x, y; };
 enum FlightMode : uint8_t { ROUTE, FREEPLAY, MISSION, LANDING };
-enum Location : uint8_t { LOC_CLASSIC, LOC_DESERT, LOC_ALPINE, LOC_LAKES, LOC_COAST, LOC_CITY, LOC_COUNT };
+// The real places come last: saved settings and passport stamps store these numbers.
+enum Location : uint8_t { LOC_CLASSIC, LOC_DESERT, LOC_ALPINE, LOC_LAKES, LOC_COAST, LOC_CITY,
+                          LOC_SYDNEY, LOC_SINGAPORE, LOC_KL, LOC_SF, LOC_COUNT };
 constexpr int CITY_BLOCK_SHIFT = 7;  // 128 m city blocks
 static inline bool cityPark(int x, int y) {
   return ((uint32_t(x) * 13 + uint32_t(y) * 7) & 31) == 5;
@@ -619,6 +621,11 @@ static constexpr Landscape LOCATIONS[LOC_COUNT] = {
     {"LAKE COUNTRY",     10000, 0.3f, 1.2f, 1250, 1000, 180,  3, RGB(65, 133, 72), RGB(86, 151, 84), RGB(137, 155, 81), RGB(30, 100, 54), RGB(24, 86, 151)},
     {"TROPICAL COAST",    9000, 0.5f, 0.9f, 1650, 1050,   0,  3, RGB(77, 156, 67), RGB(96, 171, 74), RGB(205, 178, 108), RGB(32, 111, 52), RGB(16, 146, 152)},
     {"METRO CITY",        10000, 0.0f, 1.0f,    0,    0,   0,  3, RGB(147, 148, 153), RGB(165, 166, 168), RGB(66, 104, 68), RGB(35, 90, 48), RGB(37, 91, 120)},
+    // real places (places.h lays out their coasts, hills and rivers by hand)
+    {"SYDNEY",            10000, 0.0f, 1.0f,    0,    0,   0,  3, RGB(86, 128, 72), RGB(104, 142, 84), RGB(176, 128, 98), RGB(40, 92, 48), RGB(22, 84, 140)},
+    {"SINGAPORE",         10000, 0.0f, 1.0f,    0,    0,   0,  3, RGB(62, 140, 70), RGB(80, 156, 80), RGB(190, 186, 170), RGB(24, 104, 50), RGB(20, 120, 140)},
+    {"KUALA LUMPUR",      10000, 0.0f, 1.0f,    0,    0,  70,  3, RGB(56, 132, 58), RGB(72, 148, 66), RGB(150, 160, 84), RGB(20, 96, 40), RGB(60, 110, 110)},
+    {"SAN FRANCISCO",     10000, 0.0f, 1.0f,    0,    0,   0,  7, RGB(138, 140, 92), RGB(156, 154, 104), RGB(176, 170, 150), RGB(58, 96, 56), RGB(38, 88, 120)},
 };
 
 // MISSION mode challenges, each scored 0-3 stars.
@@ -811,6 +818,7 @@ struct Sim {
   struct Lake { float x, y, r; } lakes[7];  // the last one is the bay
   int nlakes;
   float riverX[14], riverY[14];
+  float placeX, placeY;  // real places: where the hand-laid map is anchored (the home threshold)
   uint8_t season;    // 0 summer, 1 autumn, 2 winter, 3 spring (setup)
   uint8_t livery;    // own aircraft tail livery (setup)
   float gbx[NG], gby[NG];  // MOVING GATES: where each gate swings about
@@ -990,11 +998,13 @@ static inline const char *rwyName(float yaw) { return fabsf(wrapPi(yaw)) < 1.6f 
 static inline int aiCallsign(int i) { return 100 + (i * 137 + 41) % 900; }
 #include "long-haul.h"
 #include "failures.h"
+#include "places.h"
 
 // Is (x, y) water, or within margin metres of it? Sea, lakes, the bay (an oval, the last lake) and the river.
 // Nothing built or planted goes there.
 static bool waterAt(const Sim &s, float x, float y, float margin = 0) {
   if (overSea(s, x, y) || (margin > 0 && (overSea(s, x, y - margin) || overSea(s, x, y + margin)))) return true;
+  if (placeWater(s, x, y, margin)) return true;
   for (int k = 0; k < s.nlakes; k++) {
     const Sim::Lake &lake = s.lakes[k];
     const float rx = lake.r + margin, ry = lake.r * 0.8f + margin;
@@ -2328,6 +2338,38 @@ static void worldInit(Sim &s) {
   };
   const Landscape &land = LOCATIONS[s.location];
   s.npeaks = 0;
+  s.placeX = homeX;
+  s.placeY = homeY;
+  if (const Place *place = placeOf(s)) {  // a real place: everything is laid out by hand, nothing rolled
+    for (int k = 0; k < place->npeaks; k++) {
+      const PlacePeak &p = place->peaks[k];
+      if (inland(homeX + p.x, homeY + p.y, p.r)) s.peaks[s.npeaks++] = {homeX + p.x, homeY + p.y, (float)p.h, (float)p.r};
+    }
+    s.nlakes = 0;
+    for (int k = 0; k < place->nlakes; k++) {
+      const PlaceLake &lake = place->lakes[k];
+      if (inland(homeX + lake.x, homeY + lake.y, lake.r)) s.lakes[s.nlakes++] = {homeX + lake.x, homeY + lake.y, (float)lake.r};
+    }
+    s.bayX = s.longHaul ? (x0 + x1) / 2 : (float)place->bayX;
+    s.bayY = s.longHaul ? (s.landSide ? y1 + 8500 : y0 - 8500) : (float)place->bayY;
+    s.lakes[s.nlakes++] = {s.bayX, s.bayY, BAY_R};
+    s.nstrips = 0;
+    for (int tries = 0; tries < 60 && s.nstrips < 3; tries++) {
+      float gx = x0 - 4000 + frand(s.rng) * (x1 - x0 + 8000), gy = y0 - 2000 + frand(s.rng) * (y1 - y0 + 4000);
+      bool ok = inland(gx, gy, 700) && terrainHeight(s, gx, gy) <= 0 && terrainHeight(s, gx, gy + 600) <= 0 &&
+                !placeWater(s, gx, gy, 300) && !placeWater(s, gx, gy + 600, 300) && !placeDistrict(s, gx, gy + 300);
+      for (int ap = 0; ap < airportCount(s) && ok; ap++)
+        if (fabsf(gx - s.airports[ap].x) < 2500 && gy > s.airports[ap].y - 2500 && gy < s.airports[ap].y + RWY_LEN + 2500) ok = false;
+      for (int k = 0; k < s.nlakes && ok; k++)
+        if (hypotf(gx - s.lakes[k].x, gy + 300 - s.lakes[k].y) < s.lakes[k].r + 500) ok = false;
+      if (ok) s.strips[s.nstrips++] = {gx, gy};
+    }
+    for (int k = 0; k < 14; k++) {
+      s.riverX[k] = homeX + (place->river ? place->river[k][0] : 0);
+      s.riverY[k] = homeY + (place->river ? place->river[k][1] : 0);
+    }
+    return;
+  }
   auto peak = [&](float x, float y) {
     if (land.peakHeight == 0 || s.npeaks >= 24 || !inland(x, y, 4000 * land.peakRadius)) return;
     Sim::Peak &p = s.peaks[s.npeaks++];
@@ -2698,6 +2740,7 @@ static void simReset(Sim &s, bool fromGate = true) {
   bool apEnabled = s.apEnabled;
   float camOrbit = s.camOrbit;
   uint32_t rng = s.rng ? s.rng : 12345;
+  if (mode == MISSION && isPlace(location)) location = LOC_CLASSIC;  // the challenges are built for the classic map
   memset(&s, 0, sizeof s);
   s.best = best;
   s.cam = cam;
@@ -2758,6 +2801,10 @@ static void simReset(Sim &s, bool fromGate = true) {
     s.gate = NG;
   } else {
     makeRoute(s, 0, RWY_LEN, s.airports[1].x, s.airports[1].y, 1);
+  }
+  if (const Place *place = placeAt(location); place && !s.longHaul) {  // a real place: its own airports
+    for (int ap = 1; ap < MAX_AIRPORTS; ap++) s.airports[ap] = {(float)place->apX[ap], (float)place->apY[ap]};
+    if (!fullMap(s)) makeRoute(s, 0, RWY_LEN, s.airports[1].x, s.airports[1].y, 1);
   }
   if (s.longHaul) {  // scenery only; each country's weather is picked below, with the trip's weather
     s.homeWeather = s.awayWeather = s.weather;
@@ -3277,7 +3324,7 @@ static void simStep(Sim &s, float inR, float inP, float dt) {
         return;
       }
       radioClear(s);
-      atcSay(s, "WELCOME TO %s", s.longHaul ? HAUL_LANDS[haulLocation(s, s.ap)].city : AIRPORT_LAYOUTS[s.ap].name);
+      atcSay(s, "WELCOME TO %s", s.longHaul ? HAUL_LANDS[haulLocation(s, s.ap)].city : airportName(s, s.ap));
       endFlight(s, P_PARKED);
       return;
     }
@@ -4100,6 +4147,8 @@ struct View {
   struct GroundAirport { int32_t x, y; uint8_t id; };
   int32_t bayXq, bayYq;  // the bay's centre (1/64 m) for the ground pass
   bool bayOn, island;
+  const Place *place;      // real place being drawn, or null
+  int32_t placeXq, placeYq;  // its anchor (1/64 m)
   bool sea;                  // long haul: water between the two coasts (1/64 m)
   int32_t coastSouth, coastNorth;
   int cloudSheet, sheetRatio;  // cloud seen from above: strength 0..32, layer distance / ground distance * 1024
@@ -4564,6 +4613,9 @@ static void simView(const Sim &s0, View &v) {
   v.px = lroundf(ex * 64);
   v.py = lroundf(ey * 64);
   v.hq = lroundf(eye * 64);
+  v.place = placeOf(s);
+  v.placeXq = (int32_t)(s.placeX * 64);
+  v.placeYq = (int32_t)(s.placeY * 64);
   v.bayOn = s.nlakes > 0 && hypotf(s.bayX - ex, s.bayY - ey) < BAY_R + 4000;
   v.bayXq = (int32_t)(s.bayX * 64);
   v.bayYq = (int32_t)(s.bayY * 64);
@@ -5409,7 +5461,7 @@ static void simView(const Sim &s0, View &v) {
   {
     struct Obj { float d; uint8_t kind, idx, ap; };
     constexpr int MAX_BUILDINGS = 44;
-    constexpr int MAX_OBJ = MAX_AIRPORTS * 12 + 32 + MAX_BUILDINGS + 48;
+    constexpr int MAX_OBJ = MAX_AIRPORTS * 12 + 32 + MAX_BUILDINGS + 48 + 16;
     Obj ob[MAX_OBJ];
     constexpr int PIER_PARTS = 3, TERMINAL_PARTS = 4 + 1 + PIER_PARTS + 1;  // concourse, hub, pier, its end block
     struct Bld { float x0, x1, y0, y1, h; } bld[MAX_BUILDINGS];
@@ -5465,6 +5517,22 @@ static void simView(const Sim &s0, View &v) {
           ob[no++] = {dx*dx + dy*dy, 10, uint8_t(i), 0};
       }
     }
+    if (const Place *place = placeOf(s); place && seeGround) {  // landmarks of a real place, seen from far off
+      const float haze = v.invH < 6.4f * 2600 ? v.invH / 6.4f : 1e9f;  // fog hides them like everything else
+      for (int i = 0; i < place->nlandmarks; i++) {
+        const Landmark &m = place->landmarks[i];
+        const float lx = s.placeX + m.x, ly = s.placeY + m.y, dx = lx - ex, dy = ly - ey;
+        const float reach = fminf(m.kind == LM_TOWER ? 7000 : 10000, haze);
+        const float rad = m.kind == LM_ARCH_BRIDGE ? m.a + 200 : m.kind == LM_SUSPENSION ? m.a + 340 :
+                          m.kind == LM_BAY_BRIDGE || m.kind == LM_CAUSEWAY ? m.a : m.kind == LM_OPERA ? 120 :
+                          m.kind == LM_MBS ? 230 : m.c;
+        if (dx * dx + dy * dy > reach * reach || overSea(s, lx, ly) || no >= MAX_OBJ - MAX_BUILDINGS - 48) continue;
+        float c[3];
+        cam(lx, ly, 60, c);
+        if (c[2] < -rad || fabsf(c[0]) > c[2] + rad * 1.5f || fabsf(c[1]) > c[2] * 0.75f + rad * 1.5f) continue;
+        ob[no++] = {dx * dx + dy * dy, 14, (uint8_t)i, 0};
+      }
+    }
     if (missionIs(s, M_AIRSHOW)) {
       float dx = SHOW_X - ex, dy = SHOW_Y - 310 - ey;
       if (dx*dx + dy*dy < 4500 * 4500 && no < sizeof ob / sizeof ob[0])
@@ -5496,8 +5564,13 @@ static void simView(const Sim &s0, View &v) {
             float bx = (i + (city ? 0.5f : 0.2f + (g & 255) / 420.0f)) * cell;
             float by = (j + (city ? 0.5f : 0.2f + ((g >> 8) & 255) / 420.0f)) * cell;
             bool town = false;
+            int districtHeight = 0;
             if (city) {
               if (cityPark(i, j)) continue;
+            } else if (v.place) {  // real places: built up where the city really is
+              districtHeight = placeDistrict(s, bx, by);
+              town = districtHeight > 0;
+              if ((g >> 16) % 100 >= (town ? 85u : 30u) || placeBuilt(s, bx, by)) continue;
             } else {
               // The country maps use the same town centres as the night lights.
               int ti = (int)floorf(bx / 3000), tj = (int)floorf(by / 3000);
@@ -5534,7 +5607,7 @@ static void simView(const Sim &s0, View &v) {
               }
             if (skip || terrainHeight(s, bx, by) > 3) continue;
             float wd = town ? 16 + (g >> 22) % 20 : 9 + (g >> 22) % 10, dp = town ? 16 + (g >> 26) % 20 : 9 + (g >> 26) % 9;
-            float ht = town ? 12 + (g >> 3) % 45 : 5 + (g >> 3) % 9;
+            float ht = town ? 12 + (g >> 3) % (districtHeight ? districtHeight : 45) : 5 + (g >> 3) % 9;
             if (city) {
               wd = 43 + ((g >> 22) & 47);
               dp = 43 + ((g >> 25) & 47);
@@ -5705,7 +5778,7 @@ static void simView(const Sim &s0, View &v) {
     auto cost = [&](const Obj &o) {
       if (o.kind == 12) return o.d < 150 * 150 ? 130 : 46;
       if (o.kind == 1) return o.d < 260 * 260 ? 130 : 46;
-      return o.kind == 0 ? (o.idx == 4 ? 60 : 22) : o.kind == 3 ? 6 : o.kind == 13 ? 8 : 12;
+      return o.kind == 0 ? (o.idx == 4 ? 60 : 22) : o.kind == 3 ? 6 : o.kind == 13 ? 8 : o.kind == 14 ? 40 : 12;
     };
     int budget = MAX_WORLD_TRI + 90;  // the costs are upper estimates
     for (int i = 0; i < no; i++) budget -= cost(ob[i]);
@@ -5761,6 +5834,24 @@ static void simView(const Sim &s0, View &v) {
       } else if (ob[i].kind == 13) {
         const JetBridge &bridge = JET_BRIDGES[ob[i].idx];
         jetBridge(ox + bridge.x0, oy + bridge.y0, ox + bridge.x1, oy + bridge.y1);
+      } else if (ob[i].kind == 14) {
+        const Landmark &m = v.place->landmarks[ob[i].idx];
+        // beyond the ground's own haze a landmark fades into the sky instead of popping in
+        const float away = sqrtf(ob[i].d);
+        const int fade = away < 2200 ? 0 : (int)fminf(215, (away - 2200) / 7800 * 215);
+        auto far = [&](uint16_t col) { return fade ? mix565(col, PAL.haze, fade) : col; };
+        auto tri3 = [&](float ax, float ay, float az, float bx, float by, float bz, float cx, float cy, float cz, uint16_t col) {
+          const float w[3][3] = {{ax, ay, az}, {bx, by, bz}, {cx, cy, cz}};
+          poly(w, 3, far(col), v.tri, v.ntri, MAX_WORLD_TRI);
+        };
+        auto flat = [&](float ax, float ay, float az, float bx, float by, float bz, float cx, float cy, float cz,
+                        float dx, float dy, float dz, uint16_t col) { quad(ax, ay, az, bx, by, bz, cx, cy, cz, dx, dy, dz, far(col)); };
+        auto hazeBox = [&](float x0, float x1, float y0, float y1, float z0, float z1, uint16_t cw, uint16_t ce, uint16_t cns,
+                           uint16_t ct) { box(x0, x1, y0, y1, z0, z1, far(cw), far(ce), far(cns), far(ct)); };
+        auto beacon = [&](float bx, float by, float bz) {
+          if (PAL.night && fmodf(s.clockT, 1.6f) < 1.1f) light(v.nav, v.nnav, 40, bx, by, bz, RGB(255, 60, 40), true);
+        };
+        drawLandmark(m, s.placeX + m.x, s.placeY + m.y, ex, ey, ez, hazeBox, flat, tri3, beacon);
       } else if (ob[i].kind == 10) {
         const auto &mark = SURVEY[ob[i].idx];
         float x = mark.x, y = mark.y, z = terrainHeight(s, x, y);
@@ -6680,7 +6771,7 @@ static void simView(const Sim &s0, View &v) {
   v.report[0][0] = 0;
   if (s.phase == P_PARKED && (s.mode == ROUTE || s.mode == FREEPLAY) && !s.onStrip && !s.onWater && !s.onCarrier && s.tdVs < 0) {
     auto place = [&](int ap, char *out, size_t size) {
-      const char *name = s.longHaul ? HAUL_LANDS[haulLocation(s, ap)].city : AIRPORT_LAYOUTS[ap].name;
+      const char *name = s.longHaul ? HAUL_LANDS[haulLocation(s, ap)].city : airportName(s, ap);
       snprintf(out, size, "%.*s", (int)strcspn(name, " "), name);
     };
     char from[16], to[16];
@@ -7209,6 +7300,7 @@ static void drawSim(Strip &st, const View &v, bool photoQuality = false) {
   const uint16_t SEA = mix565(PAL.sky[4], mix565(LOCATIONS[v.sim->homeLand].water, LOCATIONS[v.sim->awayLand].water,
                                                  v.sea ? (int)fmaxf(0, fminf(256, 256 * v.sim->y / v.sim->airports[1].y)) : 0), 168),
                  SWELL = blend565(SEA, PAL.sky[1], 7), SAND = dim565(RGB(222, 205, 158), PAL.light);
+  const uint16_t PLACE_SEA = v.sea ? SEA : BAYW, PLACE_SWELL = blend565(PLACE_SEA, PAL.sky[1], 7);
   constexpr int32_t SHORE = 1100 * 64, CITY_FAR = (int32_t)(6.4f * 4200);
   // long haul: sea or beach at this point? Leaves land to the code below.
   auto atSea = [&](int32_t gx, int32_t gy, int32_t inv, uint16_t &c) {
@@ -7245,6 +7337,28 @@ static void drawSim(Strip &st, const View &v, bool photoQuality = false) {
     uint8_t rowFields[MAX_AIRPORTS];
     int rowFieldCount = 0;
     bool rowBay = v.bayOn, rowSea = v.sea;
+    int placeUntil = 0, placeFrom = -1, placeState = 0;  // real places: shore test results reused along the row
+    int32_t placeGx = 0, placeGy = 0;
+    // Sea, harbour or beach of a real place at this ground point? Far from any shore the answer holds for
+    // the next few pixels, so most of them skip the test.
+    auto placeSea = [&](int x, int32_t gx, int32_t gy, int32_t inv, uint16_t &c) {
+      if (x >= placeUntil) {
+        const int32_t depth = placeDepth(*v.place, (gx - v.placeXq) >> 6, (gy - v.placeYq) >> 6);
+        placeState = depth > 0 ? 2 : depth > -22 ? 1 : 0;
+        placeUntil = x;
+        if (placeFrom >= 0 && x > placeFrom) {
+          const int32_t perPixel = ((abs(gx - placeGx) + abs(gy - placeGy)) >> 6) / (x - placeFrom) + 1;
+          const int32_t clear = (depth < 0 ? -depth : depth) - 40;
+          if (clear > 0) placeUntil = x + (clear / (6 * perPixel) > 48 ? 48 : clear / (6 * perPixel));
+        }
+        placeFrom = x;
+        placeGx = gx;
+        placeGy = gy;
+      }
+      if (placeState == 2) c = inv < v.invA && (hash2(gx >> 10, gy >> 9, 3) & 7) == 0 ? PLACE_SWELL : PLACE_SEA;
+      else if (placeState == 1) c = SAND;
+      return placeState != 0;
+    };
     const bool flatRow = sz == 0 && rz < 0;  // wings level: the whole row is equally far away
     uint32_t rowFar = flatRow ? ((uint32_t)v.hq << 12) / (uint32_t)-rz : 0;
     {
@@ -7393,7 +7507,8 @@ static void drawSim(Strip &st, const View &v, bool photoQuality = false) {
             const int64_t A2 = (int64_t)(BAY_R * BAY_R), B2 = (int64_t)(BAY_R * 0.8f * BAY_R * 0.8f);
             bool island = v.island && dx > -260 && dx < ISLAND_EAST && dy > -1080 && dy < 1080;
             if (!island && dx * dx * B2 + dy * dy * A2 < A2 * B2) c = BAYW;
-            else c = FLAT;
+            else if (island || !v.place || !placeSea(x, gx, gy, inv, c)) c = FLAT;
+          } else if (v.place && !cityAirport && placeSea(x, gx, gy, inv, c)) {
           } else if (cityAirport) {
             c = FLAT;
           } else if (city && inv < CITY_FAR) {
@@ -8258,10 +8373,10 @@ static void drawSetupMenu(Strip &s, const MenuView &v) {
     char runway[32];
     int ap = m.chooseSpot ? m.spotAirport : m.approach / 2;
     if (m.chooseSpot)
-      snprintf(runway, sizeof runway, "%c  %s", 'A' + ap, AIRPORT_LAYOUTS[ap].name);
+      snprintf(runway, sizeof runway, "%c  %s", 'A' + ap, airportNameAt(m.location, ap));
     else if (ap == MAX_AIRPORTS)
       snprintf(runway, sizeof runway, "METRO WEST / RWY %d", m.approach & 1 ? 18 : 36);
-    else snprintf(runway, sizeof runway, "%c %s / %d", 'A' + ap, AIRPORT_LAYOUTS[ap].name,
+    else snprintf(runway, sizeof runway, "%c %s / %d", 'A' + ap, airportNameAt(m.location, ap),
                   m.approach & 1 ? 18 : 36);
     small(176, SET_APPROACH, m.chooseSpot ? "AIRPORT" : "APPROACH", runway);
   }

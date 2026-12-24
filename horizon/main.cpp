@@ -681,8 +681,8 @@ static void drawCareerLog(Strip &s) {
   } else if (menu.logPage == 7) {
     menuHeader(s, "AIRPORT PASSPORT", "", nullptr);
     for (int i = 0; i < LOC_COUNT; i++) {
-      int y = 44 + i * 27;
-      fillRect(s, 12, y - 4, W - 24, 22, MN_CARD);
+      int y = 35 + i * 19;
+      fillRect(s, 12, y - 2, W - 24, 17, MN_CARD);
       text(s, 20, y + 3, LOCATIONS[i].name, 1, C_WHITE);
       for (int a = 0; a < MAX_AIRPORTS; a++) {
         int x = 154 + a * 23;
@@ -868,6 +868,7 @@ struct Wear { uint8_t tyres, brakes; };
 static Wear fleetWear[PLANE_COUNT];
 struct Parking { uint32_t seed; float x, y, yaw; uint8_t airport, valid; };
 static Parking parking[PLANE_COUNT][LOC_COUNT];
+constexpr int OLD_LOC_COUNT = 6;  // maps before the real places were added
 struct QuickFlight { uint8_t plane, paint, location, airport; uint32_t seed; };
 static QuickFlight quickFlight;
 static bool quickReady;
@@ -906,7 +907,7 @@ static void drawDeckMenu(Strip &s, float hold) {
   snprintf(title, sizeof title, "%s", PLANES[sim.plane].name);
   menuHeader(s, title, "FLIGHT DECK", nullptr);
   char runway[34];
-  snprintf(runway, sizeof runway, "%s %s", sim.deckRunway ? AIRPORT_LAYOUTS[(sim.deckRunway - 1) / 2].name : "SELECT RUNWAY",
+  snprintf(runway, sizeof runway, "%s %s", sim.deckRunway ? airportName(sim, (sim.deckRunway - 1) / 2) : "SELECT RUNWAY",
            sim.deckRunway ? ((sim.deckRunway - 1) & 1 ? "18" : "36") : "");
   const char *labels[] = {failureControl(sim), "FLIGHT COMPUTER", deckExtraName(), "WINDSCREEN WIPERS", "AUTOPILOT",
                           "GO AROUND", "LANDING LIGHTS", "PANEL LIGHTS", "RESUME FLIGHT", "BACK"};
@@ -934,7 +935,7 @@ static void drawToolMenu(Strip &s, float hold) {
                           "SAVE THIS APPROACH", bookmarkReady ? "LOAD SAVED APPROACH" : "NO SAVED APPROACH",
                           "TOWER RADIO", "FLIGHT DECK", "BACK"};
   char runway[44];
-  snprintf(runway, sizeof runway, "%s  RWY %s", AIRPORT_LAYOUTS[radioRunway / 2].name,
+  snprintf(runway, sizeof runway, "%s  RWY %s", airportName(sim, radioRunway / 2),
            radioRunway & 1 ? "18" : "36");
   const char *radioLabels[] = {runway, "REQUEST DEPARTURE", "REQUEST LANDING", "BACK"};
   int count = radio ? 4 : TOOL_COUNT;
@@ -1252,12 +1253,12 @@ static void startSpotting() {
 static void drawSpotting(Strip &s) {
   drawSim(s, view);
   char airport[25];
-  snprintf(airport, sizeof airport, "%s TOWER", AIRPORT_LAYOUTS[spottingAirport].name);
+  snprintf(airport, sizeof airport, "%s TOWER", airportName(sim, spottingAirport));
   textO(s, 8, 8, airport, 2, C_WHITE);
   textO(s, 8, H - 16, "TAP TRACK   2X PHOTO   HOLD BACK", 1, C_WHITE);
   if (spottingTarget >= 0) {
     const auto &a = sim.ai[spottingTarget];
-    const char *destination = a.state == AI_PARKED ? "PARKED" : AIRPORT_LAYOUTS[a.dap].name;
+    const char *destination = a.state == AI_PARKED ? "PARKED" : airportName(sim, a.dap);
     char info[54];
     snprintf(info, sizeof info, "AIR %d  %s", aiCallsign(spottingTarget), PLANES[a.type].name);
     textO(s, 8, 46, info, 1, C_YELLOW);
@@ -1789,6 +1790,11 @@ void setup() {
                   bookmark.plane < PLANE_COUNT && bookmark.paint < LIVERY_COUNT &&
                   bookmark.map < LOC_COUNT && bookmark.runway < APPROACH_COUNT && bookmark.weather < WX_COUNT;
   if (prefs.getBytesLength("parking") == sizeof parking) prefs.getBytes("parking", parking, sizeof parking);
+  else if (prefs.getBytesLength("parking") == sizeof(Parking) * PLANE_COUNT * OLD_LOC_COUNT) {  // saved before the real places
+    Parking old[PLANE_COUNT][OLD_LOC_COUNT];
+    prefs.getBytes("parking", old, sizeof old);
+    for (int plane = 0; plane < PLANE_COUNT; plane++) memcpy(parking[plane], old[plane], sizeof old[plane]);
+  }
   if (prefs.getBytesLength("fleetWear") == sizeof fleetWear) prefs.getBytes("fleetWear", fleetWear, sizeof fleetWear);
   quickReady = prefs.getBytesLength("quickFlight") == sizeof quickFlight &&
                prefs.getBytes("quickFlight", &quickFlight, sizeof quickFlight) == sizeof quickFlight &&
@@ -1849,8 +1855,12 @@ void setup() {
       savedRoute.from >= 4 || savedRoute.to >= 4 || savedRoute.from == savedRoute.to ||
       savedRoute.plane >= PLANE_COUNT || savedRoute.plane == HELICOPTER || savedRoute.weather >= WX_COUNT)
     savedRoute = {};
-  if (prefs.getBytes("flightRecords", &flightRecords, sizeof flightRecords) != sizeof flightRecords)
+  {  // the passport grew with the real places: older, shorter records still load
+    const size_t stored = prefs.getBytesLength("flightRecords");
     flightRecords = {};
+    if (stored == sizeof flightRecords || stored == sizeof flightRecords - (LOC_COUNT - OLD_LOC_COUNT))
+      prefs.getBytes("flightRecords", &flightRecords, stored);
+  }
   if (prefs.getBytes("recentFlights", recentFlights, sizeof recentFlights) != sizeof recentFlights)
     for (auto &f : recentFlights) f = {};
   for (auto &f : recentFlights)

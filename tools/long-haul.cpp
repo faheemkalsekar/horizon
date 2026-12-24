@@ -26,6 +26,7 @@ int main(int argc, char **argv) {
   const int plane = argc > 1 ? atoi(argv[1]) : 0;
   const bool quiet = argc > 3 && argv[3][0] == 'q';  // args: aircraft seed q(uiet)|v failure skip
   s.mode = ROUTE; s.longHaul = true; s.plane = plane; s.rng = argc > 2 ? atoi(argv[2]) : 1234; s.tod = 0.35f;
+  if (getenv("MAP")) s.homeLand = (Location)atoi(getenv("MAP"));  // MAP=6..9: leave from a real place
   s.wxChoice = getenv("WX") ? atoi(getenv("WX")) : 1;  // WX=0: random weather at both ends
   s.apEnabled = true;  // AUTOPILOT: AUTO HOLD in the pause menu; it flies the crossing
   simReset(s);

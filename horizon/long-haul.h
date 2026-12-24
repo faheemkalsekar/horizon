@@ -83,12 +83,16 @@ enum TalkStage : uint8_t { TALK_NONE, TALK_GATE, TALK_TAXI, TALK_TOWER, TALK_LIN
 
 // Long haul countries, one per landscape.
 struct HaulLand { const char *city, *departure, *arrival; };
-static constexpr HaulLand HAUL_LANDS[LOC_COUNT] = {{"SYDNEY", "DEENA", "BOREE"},     {"PERTH", "OTLED", "JULIM"},
-                                                   {"QUEENSTOWN", "ANPOV", "SUNGU"}, {"AUCKLAND", "LENGU", "BASIV"},
-                                                   {"NADI", "VUNDA", "NAVUA"},       {"SINGAPORE", "AROSO", "LAVAX"}};
+static constexpr HaulLand HAUL_LANDS[LOC_COUNT] = {
+    {"MELBOURNE", "DEENA", "BOREE"},  {"PERTH", "OTLED", "JULIM"},        {"QUEENSTOWN", "ANPOV", "SUNGU"},
+    {"AUCKLAND", "LENGU", "BASIV"},   {"NADI", "VUNDA", "NAVUA"},         {"HONG KONG", "AROSO", "LAVAX"},
+    {"SYDNEY", "KAMPI", "RIVET"},     {"SINGAPORE", "VMR", "LAVAX"},      {"KUALA LUMPUR", "PIBOS", "GUPTA"},
+    {"SAN FRANCISCO", "OFFSH", "PIRAT"}};
 
 static inline uint32_t hash2(int32_t a, int32_t b, uint32_t seed);
 static int destAirport(const Sim &s);
+static inline const char *airportName(const Sim &s, int ap);
+static inline bool isPlace(Location l);
 static void legDest(const Sim &s, float &tx, float &ty, int &dir);
 static void worldInit(Sim &s);
 static void flashMsg(Sim &s, const char *m, bool good);
@@ -135,8 +139,16 @@ static float haulToGo(const Sim &s) {  // metres to the destination threshold, a
 
 static void radioWord(const Sim &s, char code, char *out, size_t size) {
   auto airport = [&](int ap) {  // "METRO INTL" is called "METRO" on the radio
-    const char *name = s.longHaul ? HAUL_LANDS[haulLocation(s, ap)].city : AIRPORT_LAYOUTS[ap < 0 ? 0 : ap].name;
-    snprintf(out, size, "%.*s", (int)strcspn(name, " "), name);
+    const char *name = s.longHaul ? HAUL_LANDS[haulLocation(s, ap)].city : airportName(s, ap < 0 ? 0 : ap);
+    int length = (int)strcspn(name, " ");
+    if (!s.longHaul && isPlace(s.location)) {  // real fields keep their name: "SAN FRANCISCO", "HALF MOON"
+      length = (int)strlen(name);
+      for (const char *tail : {" INTL", " COUNTY", " SMITH", " CREEK", " BAY"}) {
+        const int cut = length - (int)strlen(tail);
+        if (cut > 0 && !strcmp(name + cut, tail)) length = cut;
+      }
+    }
+    snprintf(out, size, "%.*s", length, name);
   };
   const bool arriving = s.talk >= TALK_DESCENT;
   switch (code) {

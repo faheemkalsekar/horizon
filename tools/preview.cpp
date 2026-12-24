@@ -54,6 +54,7 @@ int main() {
   static HView hv;
   horizonView(25, 10, hv); frame([&](Strip &s) { drawHorizon(s, hv); }); save("h_bank.bmp");
 
+  if (getenv("MAP")) sim.location = (Location)atoi(getenv("MAP"));  // MAP=6..9: Sydney, Singapore, Kuala Lumpur, San Francisco
   simReset(sim);
   st("gate"); shot("s0_gate.bmp");
   for (int i = 0; i < 300; i++) simStep(sim, 0, 0, 0.02f);
