@@ -208,6 +208,7 @@ static void radioStep(Sim &s, float dt) {
   }
   s.talkText[used] = 0;
   s.talkLeft = 1.4f + used * 0.04f;  // about the time it takes to read
+  s.sound |= 1u << SND_RADIO;
   if (*in == '|') s.talkQueue[0] = in + 1;
   else {
     --s.talkCount;

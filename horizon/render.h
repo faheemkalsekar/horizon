@@ -600,6 +600,9 @@ constexpr int TOUR_LIVERY = LIVERY_COUNT - 2;
 constexpr int BUSH_LIVERY = LIVERY_COUNT - 1;
 
 struct Airport { float x, y; };
+// Things worth a beep from a buzzer. The sim only raises the bits; main.cpp turns them into tones.
+enum Sound : uint8_t { SND_GOOD, SND_WARN, SND_RADIO, SND_STALL, SND_ALARM, SND_GEAR, SND_TOUCHDOWN, SND_HARD, SND_CRASH,
+                       SND_CALL_50, SND_CALL_30, SND_CALL_10, SND_COUNT };
 enum FlightMode : uint8_t { ROUTE, FREEPLAY, MISSION, LANDING };
 // The real places come last: saved settings and passport stamps store these numbers.
 enum Location : uint8_t { LOC_CLASSIC, LOC_DESERT, LOC_ALPINE, LOC_LAKES, LOC_COAST, LOC_CITY,
@@ -752,6 +755,7 @@ struct Sim {
   float wind;    // crosswind drift, m/s east (LANDING mode)
   uint8_t mission, lvl, target;  // MISSION id / LANDING approach number / AIRPORT HOP destination
   bool noEngine;                 // ENGINE OUT: no thrust, glider drag
+  uint32_t sound;  // what just happened, one bit per Sound: whoever plays (or tests) them clears the bits
   bool passDone, done, toMenu;   // LOW PASS flown / mission succeeded / finished, back to the menu
   uint8_t stars;
   float mtime, passDist, minH, tdY;
@@ -996,6 +1000,7 @@ static void atcSay(Sim &s, const char *fmt, ...) {
   vsnprintf(s.atc, sizeof s.atc, fmt, ap);
   va_end(ap);
   s.atcT = 4.5f;
+  s.sound |= 1u << SND_RADIO;
 }
 static inline const char *rwyName(float yaw) { return fabsf(wrapPi(yaw)) < 1.6f ? "36" : "18"; }
 static inline int aiCallsign(int i) { return 100 + (i * 137 + 41) % 900; }
@@ -2911,6 +2916,7 @@ static void flashMsg(Sim &s, const char *m, bool good) {
   s.flash = m;
   s.flashGood = good;
   s.flashT = 1.0f;
+  s.sound |= 1u << (good ? SND_GOOD : SND_WARN);
   if (!good && (!strcmp(m, "OUT OF FUEL") || !strcmp(m, "ENGINE FAILURE") || !strcmp(m, "BIRD STRIKE!")))
     recordIncident(s, m);
 }
@@ -3084,7 +3090,7 @@ static float wakeStrength(const Sim &s) {
 static bool manualPowerAvailable(const Sim &s) {
   return s.plane != HELICOPTER && s.plane != GLIDER && s.mode != MISSION;
 }
-static void simStep(Sim &s, float inR, float inP, float dt) {
+static void simStepCore(Sim &s, float inR, float inP, float dt) {
   if (!s.replay) radioStep(s, dt);
   if (s.atcT > 0 && !s.talkText[0]) s.atcT -= dt;  // short notices wait for the conversation to finish
   if (s.phase != P_PARKED && s.phase != P_CRASHED && !s.replay) s.haulTime += dt;
@@ -3508,6 +3514,7 @@ static void simStep(Sim &s, float inR, float inP, float dt) {
     if (s.v < stall) {
       q -= (stall - s.v) * 0.06f;
       if (s.v < stall - 2) recordIncident(s, "STALL");
+      if (s.h - terrainHeight(s, s.x, s.y) > 3) s.sound |= 1u << SND_STALL;  // raised every step while it lasts
     }
     float wake = wakeStrength(s);
     if (wake > 0.12f && !s.wakeActive) flashMsg(s, "WAKE TURBULENCE", false);
@@ -4255,6 +4262,27 @@ struct View {
 static const uint16_t SKY_LUT[10] = {
     RGB(190, 215, 235), RGB(165, 205, 240), RGB(140, 195, 245), RGB(115, 182, 245), RGB(95, 170, 245),
     RGB(78, 158, 242),  RGB(64, 146, 238),  RGB(52, 134, 232),  RGB(42, 122, 225),  RGB(34, 110, 216)};
+
+// One step of the sim, then the sounds that step calls for: gear, touchdown, crash, height call-outs, warnings.
+static void simStep(Sim &s, float inR, float inP, float dt) {
+  const float gear = s.gear, above = s.h - terrainHeight(s, s.x, s.y);
+  const int landings = s.cntLanding, crashes = s.cntCrash;
+  const bool flying = s.phase == P_AIR;
+  simStepCore(s, inR, inP, dt);
+  if (s.replay) { s.sound = 0; return; }
+  if (s.cntCrash > crashes) s.sound |= 1u << SND_CRASH;
+  else if (s.cntLanding > landings) s.sound |= 1u << (s.tdVs < -2.5f ? SND_HARD : SND_TOUCHDOWN);
+  if (flying && s.phase == P_AIR) {
+    if ((gear < 1 && s.gear >= 1) || (gear > 0 && s.gear <= 0)) s.sound |= 1u << SND_GEAR;  // locked down or up
+    if (s.vs < -0.3f && s.gear > 0.5f) {  // on the way down to land: 50, 30 and 10 feet
+      const float now = s.h - terrainHeight(s, s.x, s.y);
+      static constexpr float CALL[3] = {15.2f, 9.1f, 3.0f};
+      for (int k = 0; k < 3; k++)
+        if (above > CALL[k] && now <= CALL[k]) s.sound |= 1u << (SND_CALL_50 + k);
+    }
+    if (failureLive(s)) s.sound |= 1u << SND_ALARM;  // raised every step until the crew deals with it
+  }
+}
 
 // Forward/right/up unit vectors for a yaw/pitch/bank attitude.
 static void attitudeBasis(float yaw, float pitch, float bank, float F[3], float R[3], float U[3]) {

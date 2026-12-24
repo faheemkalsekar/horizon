@@ -22,6 +22,10 @@ static void save(const std::string &name) {
 }
 static Sim sim;
 static View v;
+// every step also collects the sounds the sim raised, as the buzzer would
+static uint32_t heard;
+static void stepAndListen(Sim &s, float r, float p, float dt) { simStep(s, r, p, dt); heard |= s.sound; s.sound = 0; }
+#define simStep stepAndListen
 static void shot1(const char *n) { simView(sim, v); frame([&](Strip &s) { drawSim(s, v); }); save(n); }
 // every camera view: name.bmp (cockpit), name_chase.bmp, name_far.bmp
 static void shot(const char *n) {
@@ -143,4 +147,14 @@ int main() {
   sim.phase = P_AIR; sim.gate = 0; sim.h = 40; sim.v = 55; sim.x = 3000; sim.pitch = -0.4f;
   for (int i = 0; i < 500 && sim.phase == P_AIR; i++) simStep(sim, 0, -20, 0.02f);
   st("crash"); shot("s7_crash.bmp");
+  static const char *const SOUND_NAME[SND_COUNT] = {"good", "warning", "radio", "stall", "alarm", "gear", "touchdown", "hard landing",
+                                                    "crash", "50", "30", "10"};
+  int missing = 0;
+  for (Sound need : {SND_GOOD, SND_RADIO, SND_GEAR, SND_CALL_50, SND_CALL_30, SND_CALL_10, SND_CRASH})
+    if (!(heard & (1u << need))) { printf("FAIL: never heard %s\n", SOUND_NAME[need]); missing++; }
+  if (!(heard & (1u << SND_TOUCHDOWN | 1u << SND_HARD))) { printf("FAIL: never heard a touchdown\n"); missing++; }
+  printf("sounds heard:");
+  for (int k = 0; k < SND_COUNT; k++) if (heard & (1u << k)) printf(" %s", SOUND_NAME[k]);
+  printf("\n");
+  return missing != 0;
 }

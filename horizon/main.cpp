@@ -21,6 +21,7 @@
 #include "esp_random.h"
 #include <LittleFS.h>
 #include "render.h"
+#include "sound.h"
 
 #define TFT_SCK  5
 #define TFT_MOSI 6
@@ -287,7 +288,7 @@ static uint32_t storedClock;
 
 
 
-enum PauseItem : uint8_t { PAUSE_RESUME, PAUSE_SKIP_TAXI, PAUSE_SENS, PAUSE_DEAD, PAUSE_POWER, PAUSE_AP, PAUSE_COACH, PAUSE_MAP, PAUSE_NAV, PAUSE_LEVEL, PAUSE_TRIM, PAUSE_TOOLS, PAUSE_DEBRIEF, PAUSE_EXIT, PAUSE_COUNT };
+enum PauseItem : uint8_t { PAUSE_RESUME, PAUSE_SKIP_TAXI, PAUSE_SENS, PAUSE_DEAD, PAUSE_POWER, PAUSE_AP, PAUSE_COACH, PAUSE_MAP, PAUSE_NAV, PAUSE_SOUND, PAUSE_LEVEL, PAUSE_TRIM, PAUSE_TOOLS, PAUSE_DEBRIEF, PAUSE_EXIT, PAUSE_COUNT };
 static uint8_t pauseItem, deadZone;
 static constexpr float DEAD_DEGREES[] = {0, 2, 4, 6};
 struct LandingContest {
@@ -1282,20 +1283,20 @@ static void drawPause(Strip &s, float hold) {
   char degrees[10];
   snprintf(degrees, sizeof degrees, "%d DEG", (int)DEAD_DEGREES[deadZone]);
   const char *labels[] = {"RESUME", "SKIP TAXI", "TILT SENSITIVITY", "DEAD ZONE", "POWER AND BRAKES", "AUTOPILOT",
-                          "APPROACH COACH", "MAP VIEW", "NAV READOUT", "SET LEVEL", "PITCH TRIM", "FLIGHT TOOLS", "LANDING DEBRIEF", "EXIT TO HORIZON"};
+                          "APPROACH COACH", "MAP VIEW", "NAV READOUT", "SOUND", "SET LEVEL", "PITCH TRIM", "FLIGHT TOOLS", "LANDING DEBRIEF", "EXIT TO HORIZON"};
   const char *values[] = {"", canSkipTaxi(sim) ? (sim.phase == P_PUSHBACK ? "TO RUNWAY" : "TO STAND") : "ON THE GROUND", CTRL_NAME[menu.ctrl], degrees, sim.manualPower ? "MANUAL" : "AUTO",
                           sim.apEnabled ? "AUTO HOLD" : "OFF", approachCoach ? "ON" : "OFF",
                           mapMode == 1 ? "LOCAL 5 KM" : mapMode == 2 ? "OFF" : "FULL MAP",
-                          navReadout ? "ON" : "OFF", "KEEP STILL", trimActive ? "CLEAR" : sim.phase == P_AIR && sim.plane != HELICOPTER ? "SET AT CURRENT TILT" : "SET IN FLIGHT", "", approachReady ? "VIEW" : "NO DATA", ""};
+                          navReadout ? "ON" : "OFF", soundOn ? "ON" : "OFF", "KEEP STILL", trimActive ? "CLEAR" : sim.phase == P_AIR && sim.plane != HELICOPTER ? "SET AT CURRENT TILT" : "SET IN FLIGHT", "", approachReady ? "VIEW" : "NO DATA", ""};
   for (int i = 0; i < PAUSE_COUNT; i++) {
-    int y = 31 + i * 13;
+    int y = 30 + i * 12;
     bool on = pauseItem == i;
-    fillRect(s, 12, y, W - 24, 12, on ? MN_CARD_ON : MN_CARD);
-    outlineRect(s, 12, y, W - 24, 12, on ? 2 : 1, on ? C_YELLOW : MN_EDGE);
-    text(s, 20, y + 3, labels[i], 1, on ? C_WHITE : MN_DIM);
-    text(s, W - 20 - textW(values[i], 1), y + 3, values[i], 1, on ? C_YELLOW : MN_DIM);
+    fillRect(s, 12, y, W - 24, 11, on ? MN_CARD_ON : MN_CARD);
+    outlineRect(s, 12, y, W - 24, 11, 1, on ? C_YELLOW : MN_EDGE);
+    text(s, 20, y + 2, labels[i], 1, on ? C_WHITE : MN_DIM);
+    text(s, W - 20 - textW(values[i], 1), y + 2, values[i], 1, on ? C_YELLOW : MN_DIM);
   }
-  menuFooter(s, hold, (pauseItem >= PAUSE_SENS && pauseItem <= PAUSE_NAV) ? "CHANGE" : "SELECT");
+  menuFooter(s, hold, (pauseItem >= PAUSE_SENS && pauseItem <= PAUSE_SOUND) ? "CHANGE" : "SELECT");
 }
 
 static void drawContest(Strip &s, float hold) {
@@ -1383,6 +1384,7 @@ static void saveApproach() {
 }
 
 static void bootAction(bool hold) {
+  play(hold ? TUNE_SELECT : TUNE_TAP);
   switch (screen) {
     case HORIZON:
       if (hold && quickReady) {
@@ -1614,6 +1616,11 @@ static void bootAction(bool hold) {
           sim.navReadout = navReadout;
           prefs.putBool("navReadout", navReadout);
           break;
+        case PAUSE_SOUND:
+          soundOn = !soundOn;
+          if (!soundOn) soundOff();
+          prefs.putBool("sound", soundOn);
+          break;
         case PAUSE_TRIM:
           if (trimActive) trimActive = false;
           else if (sim.phase == P_AIR && sim.plane != HELICOPTER) {
@@ -1785,6 +1792,8 @@ void setup() {
   lcdInit();
 
   prefs.begin("horizon", false);
+  soundOn = prefs.getBool("sound", true);
+  soundBegin();
   bookmarkReady = prefs.getBytesLength("approachSave") == sizeof bookmark &&
                   prefs.getBytes("approachSave", &bookmark, sizeof bookmark) == sizeof bookmark &&
                   bookmark.plane < PLANE_COUNT && bookmark.paint < LIVERY_COUNT &&
@@ -2118,6 +2127,7 @@ void loop() {
     float pitchInput = p - (trimActive && before == P_AIR ? trimPitch : 0);
     int previousSample = sim.recHead;
     simStep(sim, applyDeadZone(r) * k, applyDeadZone(pitchInput) * k * (menu.ctrl >= 3 ? -1 : 1), dt);
+    playSimSounds(sim.sound);
     if (!wasReplay && sim.recHead == (previousSample + 1) % 200) {
       sim.rec[previousSample].inputRoll = (int8_t)fmaxf(-90, fminf(90, r));
       sim.rec[previousSample].inputPitch = (int8_t)fmaxf(-90, fminf(90, p));
@@ -2284,6 +2294,7 @@ void loop() {
     if (sim.achNew) {  // new achievements: keep them, announce the first new one
       uint32_t fresh = sim.achNew & ~menu.ach;
       sim.achNew = 0;
+      if (fresh) play(TUNE_AWARD);
       if (fresh) {
         menu.ach |= fresh;
         prefs.putULong("ach", menu.ach);
